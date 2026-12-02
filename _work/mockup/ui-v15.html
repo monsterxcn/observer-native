@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Observer 调试界面效果图</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  body { font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+         -webkit-font-smoothing: antialiased; }
+  .win { width: 1200px; height: 760px; display: flex; flex-direction: column;
+         background: #f5f5f7; color: #1d1d1f; }
+  .menubar { height: 38px; flex: 0 0 38px; background: #fff;
+             border-bottom: 1px solid #e5e5ea; display: flex; align-items: center;
+             padding: 0 8px; gap: 2px; }
+  .menubar .item { padding: 6px 12px; border-radius: 6px; font-size: 13px; }
+  .body { flex: 1 1 auto; display: flex; min-height: 0; }
+  .sidebar { width: 228px; flex: 0 0 228px; background: #fff;
+             border-right: 1px solid #e5e5ea; padding: 4px 0 0 0; }
+  .row { display: flex; align-items: center; height: 26px; line-height: 20px;
+         padding: 3px 8px 3px 10px; font-size: 13px; gap: 6px; }
+  .row .icon { width: 16px; height: 16px; flex: 0 0 16px; display: flex;
+               align-items: center; justify-content: center; font-size: 11px; }
+  .row.child { padding-left: 34px; }
+  .row.sel { background: #eaf2ff; color: #0b4fb3; }
+  .mdi { flex: 1 1 auto; background: #ececf0; padding: 10px 10px 0 10px;
+         display: flex; flex-direction: column; min-width: 0; }
+  .child { flex: 1 1 auto; background: #fff; border: 1px solid #e5e5ea;
+           border-radius: 12px 12px 0 0; box-shadow: 0 10px 30px rgba(16,24,40,.10);
+           display: flex; flex-direction: column; overflow: hidden; }
+  .titlebar { height: 34px; flex: 0 0 34px; display: flex; align-items: center;
+              padding: 0 8px 0 14px; border-bottom: 1px solid #e5e5ea; }
+  .titlebar .t { font-size: 13px; font-weight: 600; }
+  .titlebar .x { margin-left: auto; width: 24px; height: 24px; border: 1px solid #e5e5ea;
+                 border-radius: 7px; display: flex; align-items: center;
+                 justify-content: center; color: #6e6e73; font-size: 14px; }
+  .toolbar { height: 44px; flex: 0 0 44px; display: flex; align-items: center;
+             gap: 8px; padding: 0 12px; border-bottom: 1px solid #e5e5ea; }
+  .seg-btn { font-size: 12px; padding: 6px 14px; border: 1px solid #e5e5ea;
+             border-radius: 8px; color: #1d1d1f; background: #fff; }
+  .seg-btn.on { background: #eaf2ff; border-color: #b6d2ff; color: #0b4fb3;
+                font-weight: 600; }
+  .clock { margin-left: auto; font-size: 12px; color: #86868b; }
+  .pill { font-size: 12px; font-weight: 600; color: #0b4fb3; background: #eaf2ff;
+          border-radius: 999px; padding: 3px 10px; }
+  .stage { flex: 1 1 auto; display: flex; min-height: 0; }
+  .diagram { flex: 1 1 auto; display: flex; align-items: center;
+             justify-content: center; padding: 6px 12px 6px 8px; min-width: 0; }
+  .diagram svg { width: 646px; height: 502px; }
+  .vsep { width: 1px; flex: 0 0 1px; background: #e5e5ea; }
+  .panel { width: 312px; flex: 0 0 312px; padding: 12px; overflow: hidden;
+           display: flex; flex-direction: column; gap: 12px; }
+  .card { border: 1px solid #e5e5ea; border-radius: 12px; background: #fff;
+          padding: 12px; }
+  .card-head { display: flex; align-items: baseline; margin-bottom: 10px; }
+  .card-title { font-size: 12px; font-weight: 700; color: #6e6e73; }
+  .card-note { margin-left: auto; font-size: 11px; color: #86868b; }
+  .cols { display: flex; gap: 8px; }
+  .col { flex: 1 1 0; min-width: 0; }
+  .col-head { font-size: 11px; color: #86868b; margin: 0 0 6px 2px; }
+  .cmd { width: 100%; height: 30px; margin-bottom: 8px; font-size: 12px;
+         border: 1px solid #e0e0e6; border-radius: 7px; background: #fff;
+         color: #1d1d1f; display: flex; align-items: center; justify-content: center; }
+  .col .cmd:last-child { margin-bottom: 0; }
+  .pair { display: flex; gap: 8px; margin-top: 10px; }
+  .pair .cmd { margin: 0; }
+  .setrow { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .setrow:last-child { margin-bottom: 0; }
+  .setlabel { font-size: 12px; color: #6e6e73; width: 60px; flex: 0 0 60px; }
+  .field { flex: 1 1 auto; height: 32px; border: 1px solid #e0e0e6; border-radius: 8px;
+           background: #fbfbfd; display: flex; align-items: center; padding: 0 8px; }
+  .field .num { flex: 1 1 auto; font-family: "DejaVu Sans Mono", "Consolas", monospace;
+                font-size: 13px; font-weight: 600; text-align: right; color: #1d1d1f; }
+  .field .unit { font-size: 11px; color: #86868b; margin-left: 6px; width: 34px; }
+  .send { height: 32px; padding: 0 12px; font-size: 12px; border: 1px solid #0a6cff;
+          border-radius: 8px; background: #0a6cff; color: #fff; font-weight: 600; }
+  .segmented { display: flex; border: 1px solid #e0e0e6; border-radius: 8px;
+               overflow: hidden; }
+  .segmented div { flex: 1 1 0; height: 32px; display: flex; align-items: center;
+                   justify-content: center; font-size: 12px; color: #1d1d1f;
+                   background: #fff; }
+  .segmented div + div { border-left: 1px solid #e0e0e6; }
+  .segmented div.on { background: #0a6cff; color: #fff; font-weight: 600; }
+  .state { display: flex; align-items: center; gap: 6px; margin-top: 10px;
+           font-size: 12px; color: #6e6e73; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #c3c8d0; }
+  .dot.on { background: #17a34a; box-shadow: 0 0 0 3px rgba(23,163,74,.18); }
+  .panel .info { font-size: 11px; color: #86868b; line-height: 1.6; }
+  .statusbar { height: 28px; flex: 0 0 28px; background: #fff; border-top: 1px solid #e5e5ea;
+               display: flex; align-items: center; padding: 0 10px; font-size: 12px;
+               color: #6e6e73; }
+  .statusbar .right { margin-left: auto; }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="menubar">
+    <div class="item">文件（File）</div>
+    <div class="item">编辑（Edit）</div>
+    <div class="item">设备（Device）</div>
+    <div class="item">工具（Tools）</div>
+    <div class="item">窗口（Window）</div>
+    <div class="item">其它（Other）</div>
+  </div>
+
+  <div class="body">
+    <div class="sidebar">
+      <div class="row"><span class="icon">▼</span><span class="icon">🖥</span><span>10.9.0.2</span></div>
+      <div class="row child sel"><span class="icon">▣</span><span>网侧 afe_v3.15</span></div>
+      <div class="row child"><span class="icon">▤</span><span>机侧 inu_v3.15</span></div>
+    </div>
+
+    <div class="mdi">
+      <div class="child">
+        <div class="titlebar">
+          <span class="t">调试界面 : 10.9.0.2/afe_v3.15</span>
+          <span class="x">×</span>
+        </div>
+        <div class="toolbar">
+          <div class="seg-btn on">电路图</div>
+          <div class="seg-btn">原版图片</div>
+          <div class="seg-btn">数据列表</div>
+          <div class="clock">18:35:05</div>
+          <div class="pill">参数只读</div>
+        </div>
+
+        <div class="stage">
+          <div class="diagram">
+<svg viewBox="0 0 652 502" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .t   { font-family: "Microsoft YaHei UI","Microsoft YaHei",sans-serif; }
+    .lbl { font-size: 9px; fill: #4a5563; font-weight: 600; }
+    .lbl8 { font-size: 8px; fill: #6e6e73; }
+    .chip-l { font-size: 9px; fill: #86868b; }
+    .chip-u { font-size: 9px; fill: #86868b; text-anchor: end; }
+    .chip-v { font-size: 15px; fill: #1d1d1f; font-weight: 700; }
+    .row-l { font-size: 10px; fill: #6e6e73; }
+    .row-v { font-size: 12px; fill: #1d1d1f; font-weight: 700; text-anchor: end; }
+  </style>
+
+  <text class="t" x="330" y="22" text-anchor="middle" font-size="15" font-weight="700" fill="#1d1d1f">双馈变流器调试界面</text>
+
+  <circle cx="32" cy="106" r="15" fill="#ffffff" stroke="#5c6b82" stroke-width="1.6"/>
+  <path d="M 22 106 q 5 -8 10 0 q 5 8 10 0" fill="none" stroke="#5c6b82" stroke-width="1.3"/>
+  <text class="t" x="32" y="76" text-anchor="middle" font-size="10" font-weight="700" fill="#4a5563">电网</text>
+
+  <path d="M 43.2 96 H 76"   stroke="#d99a0a" stroke-width="1.8" fill="none"/>
+  <path d="M 47.0 106 H 76"  stroke="#1a994d" stroke-width="1.8" fill="none"/>
+  <path d="M 43.2 116 H 76"  stroke="#cc3333" stroke-width="1.8" fill="none"/>
+
+  <rect x="68" y="86" width="44" height="44" rx="3" fill="#fbfcfe" stroke="#c7cfda" stroke-width="1"/>
+  <g stroke-width="2.4" stroke-linecap="round">
+    <path d="M 78 96 H 102"  stroke="#d99a0a"/>
+    <path d="M 78 106 H 102" stroke="#1a994d"/>
+    <path d="M 78 116 H 102" stroke="#cc3333"/>
+  </g>
+  <circle cx="76" cy="96" r="2.6" fill="#d99a0a"/><circle cx="104" cy="96" r="2.6" fill="#d99a0a"/>
+  <circle cx="76" cy="106" r="2.6" fill="#1a994d"/><circle cx="104" cy="106" r="2.6" fill="#1a994d"/>
+  <circle cx="76" cy="116" r="2.6" fill="#cc3333"/><circle cx="104" cy="116" r="2.6" fill="#cc3333"/>
+  <path d="M 70 92 V 120" stroke="#9aa4b2" stroke-width="1" stroke-dasharray="3 2"/>
+  <text class="t lbl" x="66" y="80">框架断路器</text>
+  <circle cx="71" cy="142" r="3.5" fill="#17a34a"/>
+  <text class="t lbl8" x="79" y="145">闭合</text>
+
+  <path d="M 104 96 H 236"  stroke="#d99a0a" stroke-width="1.8"/>
+  <path d="M 104 106 H 236" stroke="#1a994d" stroke-width="1.8"/>
+  <path d="M 104 116 H 236" stroke="#cc3333" stroke-width="1.8"/>
+
+  <circle cx="150" cy="116" r="3" fill="#cc3333"/>
+  <circle cx="158" cy="106" r="3" fill="#1a994d"/>
+  <circle cx="166" cy="96"  r="3" fill="#d99a0a"/>
+
+  <g stroke-width="2.4" stroke-linecap="round">
+    <path d="M 238 96 H 262"  stroke="#d99a0a"/>
+    <path d="M 238 106 H 262" stroke="#1a994d"/>
+    <path d="M 238 116 H 262" stroke="#cc3333"/>
+  </g>
+  <circle cx="236" cy="96" r="2.6" fill="#d99a0a"/><circle cx="264" cy="96" r="2.6" fill="#d99a0a"/>
+  <circle cx="236" cy="106" r="2.6" fill="#1a994d"/><circle cx="264" cy="106" r="2.6" fill="#1a994d"/>
+  <circle cx="236" cy="116" r="2.6" fill="#cc3333"/><circle cx="264" cy="116" r="2.6" fill="#cc3333"/>
+  <path d="M 230 92 V 120" stroke="#9aa4b2" stroke-width="1" stroke-dasharray="3 2"/>
+  <text class="t lbl" x="228" y="80">并网接触器</text>
+  <circle cx="233" cy="142" r="3.5" fill="#17a34a"/>
+  <text class="t lbl8" x="241" y="145">闭合</text>
+
+  <path d="M 264 96 H 430"  stroke="#d99a0a" stroke-width="1.8"/>
+  <path d="M 264 106 H 428" stroke="#1a994d" stroke-width="1.8"/>
+  <path d="M 264 116 H 430" stroke="#cc3333" stroke-width="1.8"/>
+
+  <circle cx="470" cy="106" r="42" fill="#f8fbfe" stroke="#94a7bd" stroke-width="1.6"/>
+  <path d="M 437.5 100.5 A 33 33 0 0 1 440.2 91.7"  fill="none" stroke="#d99a0a" stroke-width="3"/>
+  <path d="M 437.3 110.6 A 33 33 0 0 1 437.3 101.4" fill="none" stroke="#1a994d" stroke-width="3"/>
+  <path d="M 440.2 120.3 A 33 33 0 0 1 437.5 111.5" fill="none" stroke="#cc3333" stroke-width="3"/>
+  <circle cx="470" cy="106" r="22" fill="#fdf1e0" stroke="#c08a45" stroke-width="1.3"/>
+  <path d="M 463 90 V 122 M 470 88 V 124 M 477 90 V 122" stroke="#b0762f" stroke-width="1.6" fill="none"/>
+  <rect x="510" y="102.5" width="110" height="7" fill="#8a94a4"/>
+  <circle cx="568" cy="106" r="7" fill="#ffffff" stroke="#5a6473" stroke-width="2"/>
+  <circle cx="584" cy="106" r="7" fill="#ffffff" stroke="#5a6473" stroke-width="2"/>
+  <circle cx="600" cy="106" r="7" fill="#ffffff" stroke="#5a6473" stroke-width="2"/>
+  <rect x="564" y="113" width="8" height="6" fill="#3b424e"/>
+  <rect x="580" y="113" width="8" height="6" fill="#3b424e"/>
+  <rect x="596" y="113" width="8" height="6" fill="#3b424e"/>
+
+  <text class="t lbl8" x="424" y="88" text-anchor="end">定子</text>
+  <text class="t lbl8" x="470" y="162" text-anchor="middle">转子</text>
+  <text class="t lbl8" x="584" y="94" text-anchor="middle">滑环</text>
+
+  <path d="M 150 116 V 230 Q 150 236 156 236 H 186" fill="none" stroke="#cc3333" stroke-width="1.8"/>
+  <path d="M 158 106 V 240 Q 158 246 164 246 H 196" fill="none" stroke="#1a994d" stroke-width="1.8"/>
+  <path d="M 166 96  V 250 Q 166 256 172 256 H 206" fill="none" stroke="#d99a0a" stroke-width="1.8"/>
+
+  <path d="M 186 236 H 244" stroke="#cc3333" stroke-width="1.8"/>
+  <path d="M 196 246 H 244" stroke="#1a994d" stroke-width="1.8"/>
+  <path d="M 206 256 H 244" stroke="#d99a0a" stroke-width="1.8"/>
+
+  <g stroke-width="2.4" stroke-linecap="round">
+    <path d="M 198 236 H 222" stroke="#cc3333"/>
+    <path d="M 198 246 H 222" stroke="#1a994d"/>
+    <path d="M 198 256 H 222" stroke="#d99a0a"/>
+  </g>
+  <circle cx="196" cy="236" r="2.6" fill="#cc3333"/><circle cx="224" cy="236" r="2.6" fill="#cc3333"/>
+  <circle cx="196" cy="246" r="2.6" fill="#1a994d"/><circle cx="224" cy="246" r="2.6" fill="#1a994d"/>
+  <circle cx="196" cy="256" r="2.6" fill="#d99a0a"/><circle cx="224" cy="256" r="2.6" fill="#d99a0a"/>
+  <path d="M 190 232 V 260" stroke="#9aa4b2" stroke-width="1" stroke-dasharray="3 2"/>
+  <text class="t lbl" x="186" y="228">主接触器</text>
+  <circle cx="191" cy="278" r="3.5" fill="#17a34a"/>
+  <text class="t lbl8" x="199" y="281">闭合</text>
+
+  <rect x="244" y="196" width="96" height="96" rx="8" fill="#f8fafd" stroke="#b8c3d1"/>
+  <text class="t" x="254" y="212" font-size="9" font-weight="700" fill="#4a5563">网侧功率单元 AFE</text>
+  <g stroke="#5c6b82" stroke-width="1.5" fill="none">
+    <path d="M 278 228 V 252"/>
+    <path d="M 270 240 H 277"/>
+    <path d="M 284 228 L 296 240 L 284 252"/>
+    <path d="M 296 228 V 252"/>
+  </g>
+  <circle cx="256" cy="272" r="4.5" fill="#e5484d"/>
+  <text class="t" x="264" y="276" font-size="9" font-weight="700" fill="#c8321f">故障 0x024F</text>
+
+  <rect x="452" y="196" width="96" height="96" rx="8" fill="#f8fafd" stroke="#b8c3d1"/>
+  <text class="t" x="462" y="212" font-size="9" font-weight="700" fill="#4a5563">机侧功率单元 INU</text>
+  <g stroke="#5c6b82" stroke-width="1.5" fill="none">
+    <path d="M 486 228 V 252"/>
+    <path d="M 478 240 H 485"/>
+    <path d="M 492 228 L 504 240 L 492 252"/>
+    <path d="M 504 228 V 252"/>
+  </g>
+  <circle cx="464" cy="272" r="4.5" fill="#e5484d"/>
+  <text class="t" x="472" y="276" font-size="9" font-weight="700" fill="#c8321f">故障 0x02BD</text>
+
+  <path d="M 340 222 H 452" stroke="#c0392b" stroke-width="2.4"/>
+  <path d="M 340 268 H 452" stroke="#2f66b5" stroke-width="2.4"/>
+  <path d="M 396 222 V 240" stroke="#3b424e" stroke-width="2"/>
+  <path d="M 384 240 H 408" stroke="#3b424e" stroke-width="2.4"/>
+  <path d="M 384 247 H 408" stroke="#3b424e" stroke-width="2.4"/>
+  <path d="M 396 247 V 268" stroke="#3b424e" stroke-width="2"/>
+  <text class="t" x="346" y="215" font-size="11" font-weight="700" fill="#c0392b">+</text>
+  <text class="t" x="346" y="282" font-size="11" font-weight="700" fill="#2f66b5">−</text>
+  <text class="t" x="414" y="250" font-size="7.5" fill="#6e6e73">母线电容</text>
+  <text class="t lbl" x="396" y="292" text-anchor="middle">直流母线</text>
+
+  <path d="M 548 236 H 594 Q 600 236 600 230 V 119" fill="none" stroke="#d99a0a" stroke-width="1.8"/>
+  <path d="M 548 246 H 578 Q 584 246 584 240 V 119" fill="none" stroke="#1a994d" stroke-width="1.8"/>
+  <path d="M 548 256 H 562 Q 568 256 568 250 V 119" fill="none" stroke="#cc3333" stroke-width="1.8"/>
+
+  <g>
+    <rect x="10" y="150" width="104" height="38" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="19" y="163">电网电压</text>
+    <text class="t chip-u" x="105" y="163">V</text>
+    <text class="t chip-v" x="19" y="181">75.16</text>
+  </g>
+  <g>
+    <rect x="10" y="194" width="104" height="38" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="19" y="207">有功</text>
+    <text class="t chip-u" x="105" y="207">kW</text>
+    <text class="t chip-v" x="19" y="225">106.0</text>
+  </g>
+  <g>
+    <rect x="10" y="238" width="104" height="38" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="19" y="251">无功</text>
+    <text class="t chip-u" x="105" y="251">kvar</text>
+    <text class="t chip-v" x="19" y="269">106.2</text>
+  </g>
+  <g>
+    <rect x="296" y="42" width="104" height="36" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="305" y="55">定子电压</text>
+    <text class="t chip-u" x="391" y="55">V</text>
+    <text class="t chip-v" x="305" y="72">120.3</text>
+  </g>
+  <g>
+    <rect x="500" y="24" width="92" height="34" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="509" y="37">转速</text>
+    <text class="t chip-u" x="583" y="37">r/min</text>
+    <text class="t chip-v" x="509" y="53" font-size="14">39.21</text>
+  </g>
+  <g>
+    <rect x="340" y="150" width="112" height="36" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="349" y="163">直流母线电压</text>
+    <text class="t chip-u" x="443" y="163">V</text>
+    <text class="t chip-v" x="349" y="180">31.08</text>
+  </g>
+  <path d="M 352 186 V 222" stroke="#c7cfda" stroke-width="1" stroke-dasharray="2 2"/>
+
+  <g>
+    <rect x="248" y="298" width="44" height="34" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="254" y="310">Id</text>
+    <text class="t chip-u" x="286" y="310">A</text>
+    <text class="t chip-v" x="254" y="326" font-size="13">40.39</text>
+  </g>
+  <g>
+    <rect x="296" y="298" width="44" height="34" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="302" y="310">Iq</text>
+    <text class="t chip-u" x="334" y="310">A</text>
+    <text class="t chip-v" x="302" y="326" font-size="13">40.77</text>
+  </g>
+  <g>
+    <rect x="456" y="298" width="44" height="34" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="462" y="310">Id</text>
+    <text class="t chip-u" x="494" y="310">A</text>
+    <text class="t chip-v" x="462" y="326" font-size="13">76.26</text>
+  </g>
+  <g>
+    <rect x="504" y="298" width="44" height="34" rx="6" fill="#ffffff" stroke="#d7dce4"/>
+    <text class="t chip-l" x="510" y="310">Iq</text>
+    <text class="t chip-u" x="542" y="310">A</text>
+    <text class="t chip-v" x="510" y="326" font-size="13">76.87</text>
+  </g>
+
+  <rect x="12" y="340" width="628" height="154" rx="9" fill="#f9fafc" stroke="#d7dce4"/>
+  <text class="t" x="26" y="358" font-size="11" font-weight="700" fill="#4f5a68">系统观测状态量</text>
+  <text class="t" x="625" y="358" font-size="9" fill="#86868b" text-anchor="end">每 0.7 秒刷新</text>
+  <path d="M 26 366 H 625" stroke="#d7dce4" stroke-width="1"/>
+
+  <text class="t row-l" x="30" y="388">同步</text>
+  <circle cx="66" cy="384" r="4" fill="#c3c8d0"/>
+  <text class="t row-v" x="300" y="389">未同步</text>
+  <text class="t row-l" x="330" y="388">网侧温度</text>
+  <text class="t row-v" x="624" y="389">30.24 / 30.66 ℃</text>
+
+  <text class="t row-l" x="30" y="414">相位差</text>
+  <text class="t row-v" x="300" y="415">58.95 °</text>
+  <text class="t row-l" x="330" y="414">机侧温度</text>
+  <text class="t row-v" x="624" y="415">24.69 / 24.15 ℃</text>
+
+  <text class="t row-l" x="30" y="440">网侧状态</text>
+  <text class="t row-v" x="300" y="441">706.0</text>
+  <text class="t row-l" x="330" y="440">网侧频率</text>
+  <text class="t row-v" x="624" y="441">89.16 rad/s</text>
+
+  <text class="t row-l" x="30" y="466">机侧状态</text>
+  <text class="t row-v" x="300" y="467">633.0</text>
+  <text class="t row-l" x="330" y="466">机侧频率</text>
+  <text class="t row-v" x="624" y="467">28.54 rad/s</text>
+</svg>
+          </div>
+
+          <div class="vsep"></div>
+
+          <div class="panel">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title">手动操作</span>
+                <span class="card-note">原版按钮</span>
+              </div>
+              <div class="cols">
+                <div class="col">
+                  <div class="col-head">机侧 INU</div>
+                  <div class="cmd">运行网侧</div>
+                  <div class="cmd">运行机侧</div>
+                  <div class="cmd">并网</div>
+                  <div class="cmd">停机</div>
+                  <div class="cmd">复位</div>
+                </div>
+                <div class="col">
+                  <div class="col-head">网侧 AFE</div>
+                  <div class="cmd">网侧预充电</div>
+                  <div class="cmd">网侧合主接</div>
+                  <div class="cmd">网侧PWM</div>
+                  <div class="cmd">网侧停机</div>
+                  <div class="cmd">直流卸荷</div>
+                </div>
+              </div>
+              <div class="pair">
+                <div class="cmd">机侧合框段</div>
+                <div class="cmd">机侧循环</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><span class="card-title">功率控制</span></div>
+              <div class="setrow">
+                <span class="setlabel">转矩给定</span>
+                <div class="field"><span class="num">0.0</span><span class="unit">N·m</span></div>
+                <div class="send">下发</div>
+              </div>
+              <div class="setrow">
+                <span class="setlabel">无功给定</span>
+                <div class="field"><span class="num">0.0</span><span class="unit">kVar</span></div>
+                <div class="send">下发</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><span class="card-title">控制方式</span></div>
+              <div class="segmented">
+                <div class="on">本地控制</div>
+                <div>远程控制</div>
+              </div>
+              <div class="state"><span class="dot on"></span>当前：本地控制</div>
+            </div>
+
+            <div class="info">网关 10.9.0.2　网侧 afe_v3.15　机侧 inu_v3.15</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <span>找到 1 个网关、2 个设备。</span>
+    <span class="right">afe_v3.15 · 32 位 · 自动</span>
+  </div>
+</div>
+</body>
+</html>

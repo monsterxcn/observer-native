@@ -1,0 +1,201 @@
+"""Fault records on the converter card, read over FTP.
+
+The original Observer opened the card's FTP share in Explorer; the ported
+program lists the same afe/fault and inu/fault folders in its own window.
+Only the Python standard library is used (ftplib), so the offline package
+needs nothing extra.
+
+Record names look like
+
+    BZ10 3 2026-11-08 14#55#03 0x0006.flt
+
+where the trailing hexadecimal value is the fault code.
+"""
+
+from collections import namedtuple
+from datetime import datetime
+import ftplib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+
+FaultRecord = namedtuple("FaultRecord", "side name prefix when code path")
+
+_NAME = re.compile(
+    r"^(?P<prefix>.*?)\s*(?P<date>\d{4}-\d{2}-\d{2})\s+"
+    r"(?P<h>\d{1,2})[#:](?P<m>\d{2})[#:](?P<s>\d{2})\s+"
+    r"(?P<code>0x[0-9a-fA-F]{1,8})(?P<ext>\.[A-Za-z0-9]+)?$"
+)
+
+SIDES = ("afe", "inu")
+FAULT_DIRS = ("{side}/fault", "/{side}/fault")
+
+
+def parse_record_name(side, name, path=None):
+    """Parse 'BZ10 3 2026-11-08 14#55#03 0x0006.flt'; None when it is not one."""
+    stem = name.rsplit("/", 1)[-1]
+    if not stem.lower().endswith(".flt"):
+        return None
+    match = _NAME.match(stem.rsplit(".", 1)[0] + (".flt" if stem.lower().endswith(".flt") else ""))
+    if not match:
+        return None
+    try:
+        when = datetime(int(match.group("date")[:4]), int(match.group("date")[5:7]),
+                        int(match.group("date")[8:10]), int(match.group("h")),
+                        int(match.group("m")), int(match.group("s")))
+    except ValueError:
+        return None
+    prefix = match.group("prefix").strip()
+    return FaultRecord(side, stem, prefix, when, int(match.group("code"), 16), path or stem)
+
+
+class FaultError(Exception):
+    """A message that can be shown to the operator."""
+
+
+class FaultClient:
+    """Small wrapper around ftplib with passive mode and clear errors."""
+
+    def __init__(self, host, port=21, user="anonymous", password="anonymous@",
+                 timeout=8.0, encoding="utf-8"):
+        self.host = host
+        self.port = int(port or 21)
+        self.user = user or "anonymous"
+        self.password = password or ""
+        self.timeout = timeout
+        self.encoding = encoding
+        self.ftp = None
+
+    # -- connection ------------------------------------------------------
+    def connect(self):
+        if self.ftp is not None:
+            return self.ftp
+        ftp = ftplib.FTP()
+        ftp.encoding = self.encoding
+        try:
+            ftp.connect(self.host, self.port, timeout=self.timeout)
+        except (socket.timeout, OSError) as exc:
+            raise FaultError("无法连接 {}:{} · {}".format(self.host, self.port, exc)) from exc
+        try:
+            ftp.login(self.user, self.password)
+        except ftplib.error_perm as exc:
+            if self.encoding != "latin-1":
+                # some cards answer with GBK text that breaks the UTF-8 decoder
+                ftp.encoding = "latin-1"
+        try:
+            ftp.set_pasv(True)
+            ftp.voidcmd("TYPE I")
+        except ftplib.all_errors as exc:
+            ftp.close()
+            raise FaultError("FTP 登录失败 · {}".format(exc)) from exc
+        self.ftp = ftp
+        return ftp
+
+    def close(self):
+        if self.ftp is not None:
+            try:
+                self.ftp.quit()
+            except ftplib.all_errors:
+                self.ftp.close()
+            self.ftp = None
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    # -- browsing --------------------------------------------------------
+    def _listing(self, path):
+        ftp = self.connect()
+        try:
+            entries = list(ftp.mlsd(path, facts=["type"]))
+            return [(name, facts.get("type", "file")) for name, facts in entries]
+        except (ftplib.error_perm, ftplib.error_proto, AttributeError):
+            pass
+        except ftplib.all_errors as exc:
+            raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
+        try:
+            names = ftp.nlst(path)
+        except ftplib.all_errors as exc:
+            raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
+        return [(name.rsplit("/", 1)[-1], "file") for name in names]
+
+    def list_faults(self, side):
+        """Records in <side>/fault, newest first."""
+        errors = []
+        for template in FAULT_DIRS:
+            path = template.format(side=side)
+            try:
+                entries = self._listing(path)
+            except FaultError as exc:
+                errors.append(str(exc))
+                continue
+            records = []
+            for name, kind in entries:
+                if kind == "dir":
+                    continue
+                record = parse_record_name(side, name,
+                                           "/{}/{}".format(path.strip("/"), name))
+                if record is not None:
+                    records.append(record)
+            records.sort(key=lambda item: item.when, reverse=True)
+            return records
+        raise FaultError(errors[-1] if errors else "没有找到 {} 故障目录".format(side))
+
+    def download(self, record, folder):
+        """Fetch one record into folder (records are a few hundred kB)."""
+        ftp = self.connect()
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / record.name
+        temporary = target.with_suffix(target.suffix + ".part")
+        try:
+            with open(temporary, "wb") as handle:
+                ftp.retrbinary("RETR " + record.path, handle.write)
+        except ftplib.all_errors as exc:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise FaultError("下载 {} 失败 · {}".format(record.name, exc)) from exc
+        os.replace(temporary, target)
+        return target
+
+
+# -- settings ------------------------------------------------------------
+
+SETTINGS = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "observer-native" / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    temporary = SETTINGS.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, SETTINGS)
+
+
+def ftp_settings(host):
+    """Host specific settings with sane defaults (anonymous read-only card)."""
+    entry = dict(load_settings().get("ftp", {}).get(host, {}))
+    entry.setdefault("user", "anonymous")
+    entry.setdefault("password", "anonymous@")
+    entry.setdefault("port", 21)
+    return entry
+
+
+def remember_ftp(host, user, password, port=21):
+    data = load_settings()
+    data.setdefault("ftp", {})[host] = {"user": user, "password": password, "port": int(port)}
+    save_settings(data)

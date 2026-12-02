@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Name=龙源 Observer 原生版
+Comment=查看龙源变频器变量、调试模板和离线数据
+Exec=observer-native
+Icon=applications-engineering
+Type=Application
+Terminal=false
+Categories=Utility;Engineering;

@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+"""Entry point for the native Linux Observer application."""
+
+import argparse
+from pathlib import Path
+import sys
+
+from observer_data import load_debug, load_device, load_parameters, load_scope
+from profiles import PROFILES, device_file, profile_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(description="龙源 Observer 原生版")
+    home = Path(__file__).resolve().parent
+    candidates = (home / "profiles", home / "software",
+                  home.parent / "龙源变频器Observer")
+    default = next((path for path in candidates if path.is_dir()), candidates[-1])
+    parser.add_argument("--profiles-root", type=Path, default=default)
+    parser.add_argument("--verify", action="store_true", help="核对四套随包文件")
+    parser.add_argument("--selftest", type=Path, help="依次打开各窗口并保存截图后退出")
+    args = parser.parse_args()
+    if args.verify:
+        for profile in PROFILES:
+            descriptions = [load_device(device_file(args.profiles_root, profile, side)) for side in ("afe", "inu")]
+            debug = profile_dir(args.profiles_root, profile) / "debug"
+            layouts = [load_debug(path) for path in sorted(debug.glob("*.dbg"))]
+            assert all(layout.image and layout.image.is_file() for layout in layouts)
+            snapshots = [load_parameters(path) for path in sorted(debug.glob("*.par"))]
+            scopes = [load_scope(path) for path in sorted(debug.glob("*.scp"))]
+            print("{} {} AFE {}/{} INU {}/{} DBG {} PAR {} SCP {}".format(
+                profile.label, profile.release,
+                len(descriptions[0].parameters), len(descriptions[0].variables),
+                len(descriptions[1].parameters), len(descriptions[1].variables),
+                len(layouts), len(snapshots), len(scopes)))
+        return 0
+
+    from observer_ui import run
+    return run(args.profiles_root, args.selftest)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, ImportError) as error:
+        sys.exit(str(error))

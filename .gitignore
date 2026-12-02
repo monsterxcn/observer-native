@@ -1,0 +1,8 @@
+# Python caches
+__pycache__/
+*.pyc
+
+# Build outputs (published separately as release artefacts)
+release/
+software/backup/*.tar.gz
+*.deb
