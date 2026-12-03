@@ -13,10 +13,15 @@ import re
 import select
 import socket
 import struct
+import threading
 import time
 
 
 LOCAL_PORT = 8090
+# One UDP socket on 8090 may exist at a time (the gateway answers one client).
+# Every caller — polling sessions, the scope block download and the network
+# diagnosis — takes this lock, or two threads collide with EADDRINUSE.
+NET = threading.Lock()
 GATEWAY_PORT = 8091
 LINK_REQUEST = struct.Struct("<6H4s")
 FRAME_HEADER = struct.Struct("<HH")
@@ -604,7 +609,7 @@ def _discovery_destination(gateway, local_ip):
     return str(gateway)
 
 
-def read_variables(gateway, description, addresses, device=None):
+def read_variables(gateway, description, addresses, device=None, timeout=2.0):
     """Discover the requested DEV on one gateway and read only its selected addresses."""
     try:
         ip = IPv4Address(gateway)
@@ -642,7 +647,7 @@ def read_variables(gateway, description, addresses, device=None):
                 found = parse_announcement(data, sequence)
                 return found if found and found.description == description.lower() else None
 
-            device = _receive(connection, time.monotonic() + 2, peer, match_device)
+            device = _receive(connection, time.monotonic() + timeout, peer, match_device)
             if device is None:
                 raise ValueError("网关未返回与所选设备描述匹配的发现回复。")
         size = ADDRESS_LIMITS[device.family]
@@ -655,7 +660,7 @@ def read_variables(gateway, description, addresses, device=None):
                 connection.sendto(request, peer)
             else:
                 _send_from(connection, request, peer, interface)
-            reply = _receive(connection, time.monotonic() + 2, peer,
+            reply = _receive(connection, time.monotonic() + timeout, peer,
                              lambda data: parse_read_batch(data, sequence, device, batch))
             if reply is None:
                 raise ValueError("网关未返回与所选变量匹配的读取回复。")

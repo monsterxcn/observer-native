@@ -5,10 +5,10 @@ from collections import namedtuple
 
 Profile = namedtuple("Profile", "key label release folder revision")
 PROFILES = (
-    Profile("phase2-2mw", "二期 2 MW", "V2.4.1", "ObserverV2.4.1", "2.0"),
-    Profile("phase3-2mw", "三期 2 MW", "V2.3.1b", "ObserverV2.3.1b", "2.0"),
-    Profile("phase3-15mw", "三期 1.5 MW", "V2.2", "Observer15_V2.2", "3.15"),
-    Profile("sishui-2mw", "HG06 等换型", "V2.1 Sishui", "Observer20_V2.1Sishui", "3.20"),
+    Profile("phase2-2mw", "龙源电气二代2MW变频器技改", "V2.4.1", "ObserverV2.4.1", "2.0"),
+    Profile("phase3-2mw", "龙源电气三代2MW变频器", "V2.3.1b", "ObserverV2.3.1b", "2.0"),
+    Profile("phase3-15mw", "日立换型龙源电气1.5MW变频器", "V2.2", "Observer15_V2.2", "3.15"),
+    Profile("sishui-2mw", "ABB换型龙源电气2MW变频器", "V2.1 Sishui", "Observer20_V2.1Sishui", "3.20"),
 )
 
 # The same models also ship in folders carrying the plant description; both

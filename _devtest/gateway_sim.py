@@ -9,6 +9,7 @@ without a wind turbine on the desk.
 """
 
 import argparse
+import math
 from pathlib import Path
 import socket
 import struct
@@ -16,8 +17,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from profiles import PROFILES, device_file  # noqa: E402
+from profiles import PROFILES, device_file, profile_dir  # noqa: E402
 from observer_data import load_debug, load_device  # noqa: E402
+import observer_scope  # noqa: E402
 
 ALLOCATION_UNITS = struct.Struct("<HH")
 DISCOVERY_PREFIX = b"\x01\x00\x00\x00"
@@ -114,6 +116,7 @@ class Side:
         self.family = 32
         self.serial = serial
         self.firmware = firmware
+        self.scope = observer_scope.load_config(profile_dir(root, profile), profile, side)
         path = Path(device_file(root, profile, side))
         device = load_device(path)
         self.scale = {}
@@ -152,6 +155,10 @@ class Side:
             value = engineering(name, item) / (self.scale.get(name, 1.0) or 1.0)
             raw = encode(value, item, self.family) & ~masks.get(address, 0)
             self.values[address] = raw
+        # A fixed gateway clock for 详细信息: 2026-11-08 15:01:40.
+        self.values[0x0010] = (1 << 8) | 40
+        self.values[0x0011] = (8 << 8) | 15
+        self.values[0x0012] = ((2026 - 1900) << 8) | (11 - 1)
         for item in everything:
             if item.get("type") != "bit":
                 continue
@@ -194,7 +201,36 @@ class Side:
             self.values[address] = value
             if VERBOSE:
                 print("write {} {:#06x} = {}".format(self.description, address, value), flush=True)
+        self._capture()
         return self.writes
+
+    def _capture(self):
+        """Fill the scope RAM when 启动 is written, the way the card does."""
+        scope = getattr(self, "scope", None)
+        if scope is None or scope.start_reg is None:
+            return
+        if not self.values.get(scope.start_reg):
+            return
+        length = int(self.values.get(scope.length_reg, 200) or 200) & 0xFFFF
+        length = max(2, min(length, scope.max_length))
+        for index in range(scope.analog_count):
+            channel = self.values.get(scope.analog_regs + index)
+            if not channel:
+                continue
+            frequency = 2 + index
+            amplitude = 120.0 + 40.0 * index
+            phase = index * 1.9
+            base = scope.analog_data + index * scope.max_length
+            for point in range(length):
+                value = amplitude * math.sin(
+                    2 * math.pi * frequency * point / float(length) + phase)
+                raw = struct.unpack("<I", struct.pack("<f", value))[0]
+                if self.family == 32:
+                    self.values[base + point] = raw
+                else:
+                    self.values[base + 2 * point] = raw & 0xFFFF
+                    self.values[base + 2 * point + 1] = raw >> 16
+        self.values[scope.ready_reg] = 1
 
 
 def main():
@@ -248,7 +284,7 @@ def main():
             local = socket.inet_aton(args.ip) if args.ip else socket.inet_aton(source[0])
             for side in sides.values():
                 connection.sendto(side.announcement(sequence, local), source)
-        elif len(data) >= 12 and struct.unpack_from("<H", data, 2)[0] & 0x8000:
+        elif len(data) >= 8 and struct.unpack_from("<H", data, 2)[0] & 0x8000:
             device_id = struct.unpack_from("<H", data, 4)[0]
             opcode = struct.unpack_from("<H", data, 6)[0]
             for side in sides.values():

@@ -12,8 +12,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 
 import observer_data  # noqa: E402
+import observer_scope  # noqa: E402
 import observer_ui  # noqa: E402
 from observer_wave import WaveChannel, WaveData  # noqa: E402
+from profiles import PROFILES, profile_dir  # noqa: E402
 
 failures = []
 
@@ -100,29 +102,35 @@ def main():
             except ValueError:
                 check("{} is rejected".format(name), True)
 
-        # -- fixed grid keeps every channel aligned ---------------------
-        window = bare_scope(folder)
-        window.latest = {0x1010: 5.0, 0x1800: True}
-        for _ in range(3):
-            observer_ui.ScopeWindow.append_sample(window)
-        check("one sample per tick per channel",
-              [len(ch.samples) for ch in window.wave.channels] == [3, 3],
-              repr([len(ch.samples) for ch in window.wave.channels]))
-        # A missing reply holds the last value instead of shortening the array.
-        window.latest = {}
-        observer_ui.ScopeWindow.append_sample(window)
-        check("a missed reply holds the last value",
-              window.wave.channels[0].samples[-1] == 5.0
-              and window.wave.channels[1].samples[-1] is True,
-              repr(window.wave.channels[0].samples))
-        # The ring buffer keeps only the newest `length` points.
-        for _ in range(3):
-            observer_ui.ScopeWindow.append_sample(window)
-        check("the ring buffer trims to length",
-              all(len(ch.samples) == window.length for ch in window.wave.channels),
-              repr([len(ch.samples) for ch in window.wave.channels]))
+        # -- the scope block decoder ------------------------------------
+        import struct
+        floats = [0.0, 1.5, -2.25]
+        words = [struct.unpack("<I", struct.pack("<f", value))[0] for value in floats]
+        check("32-bit block decodes to floats",
+              observer_scope.decode_samples(words, 32) == floats,
+              repr(observer_scope.decode_samples(words, 32)))
+        packed = []
+        for value in floats:
+            raw = struct.unpack("<I", struct.pack("<f", value))[0]
+            packed.extend((raw & 0xFFFF, raw >> 16))
+        check("16-bit block joins two words per float",
+              observer_scope.decode_samples(packed, 16) == floats,
+              repr(observer_scope.decode_samples(packed, 16)))
+        check("16-bit cards need twice the addresses",
+              observer_scope.words_per_sample(16) == 2
+              and observer_scope.words_per_sample(32) == 1)
+        config = observer_scope.load_config(
+            profile_dir(ROOT / "software",
+                        next(item for item in PROFILES if item.key == "phase3-15mw")),
+            next(item for item in PROFILES if item.key == "phase3-15mw"), "afe")
+        check("the 1.5 MW card has six analog channels and a data block",
+              config.analog_count == 6 and config.analog_data == 0x2000,
+              "{} {}".format(config.analog_count, hex(config.analog_data)))
 
         # -- stopping writes a named file -------------------------------
+        window = bare_scope(folder)
+        window.wave.channels[0].samples[:] = [1.0, 2.0, 3.0, 4.0]
+        window.wave.channels[1].samples[:] = [False, True, False, True]
         saved = observer_ui.ScopeWindow.save_recording(window, "时长到 · ")
         check("a recording is written", saved is not None and Path(saved).is_file(), repr(saved))
         check("the file is named after the device",
