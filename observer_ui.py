@@ -3817,6 +3817,8 @@ class ScopeWindow(WaveViewer):
         return False
 
     def capture_failed(self, text):
+        if self.removed:
+            return False
         self.recording = False
         self.stop_event.set()
         self.refresh_recording_ui()
@@ -3825,6 +3827,8 @@ class ScopeWindow(WaveViewer):
         return False
 
     def capture_finished(self):
+        if self.removed:
+            return False
         if self.recording:
             self.recording = False
             self.refresh_recording_ui()
@@ -3986,6 +3990,7 @@ class ScopeWindow(WaveViewer):
                 label.set_text(fmt_value(value))
 
     def close(self):
+        self.recording = False
         self.stop_event.set()
         for session, key in getattr(self, "registrations", {}).values():
             session.unlisten(key)
