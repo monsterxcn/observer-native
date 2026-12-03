@@ -39,7 +39,7 @@ from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # n
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -960,7 +960,6 @@ class AdapterDialog(Gtk.Dialog):
         self.page_spec = ("网络适配器",
                           "选择搜索变频器时使用的网卡；一台机器有多个网段时按地址分别列出。",
                           "gateway")
-        self.add_buttons("确认（Enter）", Gtk.ResponseType.OK, "取消（Cancel）", Gtk.ResponseType.CANCEL)
         self.options = {"auto": (None, None)}
         self.list = Gtk.ListBox()
         self.list.get_style_context().add_class("adapter-list")
@@ -1184,19 +1183,23 @@ class AboutDialog(Gtk.Dialog):
         Gtk.Dialog.__init__(self, title="关于", parent=parent, modal=True)
         self.page_spec = (APP_NAME, "龙源变频器调试程序 · 银河麒麟原生版", "gateway", version)
         page = page_dialog(self)
-        page.add(info_rows("发布信息", (
+        columns = Gtk.Grid(column_spacing=14, row_spacing=14)
+        columns.set_column_homogeneous(True)
+        columns.set_valign(Gtk.Align.START)
+        columns.attach(info_rows("发布信息", (
             ("版 权", "国电龙源电气有限公司"),
             ("作 者", "苏哲侃"),
             ("移 植", "Observer 原生移植（GTK3 / PyGObject）"),
             ("平 台", "银河麒麟 V10 桌面（x86_64）"),
-        )))
-        page.add(info_rows("诊断信息", (
+        )), 0, 0, 1, 1)
+        columns.attach(info_rows("诊断信息", (
             ("程序版本", version),
             ("GTK", "{}.{}.{}".format(Gtk.get_major_version(), Gtk.get_minor_version(),
                                       Gtk.get_micro_version())),
             ("主 机", GLib.get_host_name()),
             ("显 卡", gpu_text()),
-        )))
+        )), 1, 0, 1, 1)
+        page.add(columns)
         text = Gtk.Label(xalign=0)
         text.set_markup("按原版 Observer 的报文格式与界面布局重写；参数与变量只读，"
                         "写入、校时和网关复位仍由原版程序完成。")
@@ -1242,6 +1245,46 @@ class InfoDialog(Gtk.Dialog):
                                           len(session.definition.variables))),
         )), 1, 0, 1, 1)
         page.add(columns)
+        self.set_default_size(780, 620)
+        root = getattr(parent, "root", Path("software"))
+        try:
+            config = load_scope_config(profile_dir(root, session.profile),
+                                       session.profile, session.side)
+        except (OSError, ValueError):
+            config = None
+        if config is not None:
+            def hexa(value):
+                return "0x{:04X}".format(value) if value is not None else "—"
+
+            analog_regs = ", ".join(hexa(config.analog_regs + index)
+                                    for index in range(max(0, config.analog_count)))
+            analog_data = ", ".join(hexa(config.analog_data + index * config.max_length)
+                                    for index in range(max(0, config.analog_count)))
+            digital_regs = ", ".join(hexa(config.digital_regs + index)
+                                     for index in range(max(0, config.digital_count))) or "—"
+            digital_bits = ", ".join(hexa(config.bit_regs + index)
+                                     for index in range(max(0, config.digital_count))) or "—"
+            scope = Gtk.Grid(column_spacing=14, row_spacing=14)
+            scope.set_column_homogeneous(True)
+            scope.set_valign(Gtk.Align.START)
+            scope.attach(info_rows("模拟通道", (
+                ("通道个数", "{} 个".format(config.analog_count)),
+                ("通道地址", analog_regs or "—"),
+                ("数据地址", analog_data or "—"),
+            )), 0, 0, 1, 1)
+            scope.attach(info_rows("数字通道与采样地址", (
+                ("数字通道", "{} 个".format(config.digital_count)),
+                ("通道 / 比特", "{}　{}".format(digital_regs, digital_bits)),
+                ("数字数据", hexa(config.digital_data)),
+                ("长度 / 分频", "{} / {}".format(hexa(config.length_reg),
+                                              hexa(config.divider_reg))),
+                ("触发通道 / 位置", "{} / {}".format(hexa(config.trigger_channel_reg),
+                                                 hexa(config.trigger_position_reg))),
+                ("运行 / 启动 / 就绪", "{} / {} / {}".format(hexa(config.run_mode_reg),
+                                                        hexa(config.start_reg),
+                                                        hexa(config.ready_reg))),
+            )), 1, 0, 1, 1)
+            page.add(scope)
         page.note("机型在「其它 → 设置…」中切换；设备时钟直接读网关的系统寄存器。")
         self.show_all()
 
@@ -2558,6 +2601,17 @@ class DiagramView(Gtk.ScrolledWindow):
         layout.set_text(str(value), -1)
         return layout.get_pixel_size()[0]
 
+    def text_height(self, context, value, size=12, bold=False):
+        layout = PangoCairo.create_layout(context)
+        font = Pango.FontDescription()
+        font.set_family("Sans")
+        font.set_absolute_size(int(round(size * Pango.SCALE)))
+        if bold:
+            font.set_weight(Pango.Weight.BOLD)
+        layout.set_font_description(font)
+        layout.set_text(str(value), -1)
+        return layout.get_pixel_size()[1]
+
     def fit_size(self, context, value, size, width, bold=True):
         """Largest of four sizes that keeps the value inside the box."""
         for candidate in (size, size - 1, size - 2, size - 3):
@@ -2645,9 +2699,9 @@ class DiagramView(Gtk.ScrolledWindow):
         context.stroke()
 
     def row(self, context, x, y, width, label, value, lamp=None):
-        label_width, _height = self.text(context, x, y, label, 10, color=self.MUTED)
+        label_width, label_height = self.text(context, x, y, label, 10, color=self.MUTED)
         if lamp is not None:
-            self.lamp_dot(context, x + label_width + 10, y + 6, lamp)
+            self.lamp_dot(context, x + label_width + 10, y + label_height / 2.0, lamp)
         room = width - label_width - 18
         size = 12
         while size > 9 and self.text_width(context, value, size, True) > room:
@@ -2832,9 +2886,10 @@ class DiagramView(Gtk.ScrolledWindow):
         self.text(context, cx, top, label, 9, bold=True, color=(0.29, 0.33, 0.39), anchor="center")
         text = "—" if state is None else ("闭合" if state else "断开")
         text_width = self.text_width(context, text, 8)
+        height = self.text_height(context, text, 8)
         left = cx - (8 + 5 + text_width) / 2.0
         self.lamp_dot(context, left + 4, lamp_y, state, radius=3.5)
-        self.text(context, left + 13, lamp_y - 8, text, 8, color=self.MUTED)
+        self.text(context, left + 13, lamp_y - height / 2.0, text, 8, color=self.MUTED)
 
     def capacitor(self, context, x1, x2, cy):
         context.set_line_width(2)
@@ -3127,9 +3182,14 @@ class SchematicView(Gtk.ScrolledWindow):
             # strip beside the circuit. A drawing area has no intrinsic size and
             # paints the bitmap at 1:1, clipped by the window instead.
             picture = Gtk.DrawingArea()
+            # Minimum size stays 1x1 so the bitmap never becomes the window's
+            # minimum width, but the widget must fill the overlay or it gets a
+            # 1-pixel allocation and the background disappears.
             picture.set_size_request(1, 1)
-            picture.set_halign(Gtk.Align.START)
-            picture.set_valign(Gtk.Align.START)
+            picture.set_hexpand(True)
+            picture.set_vexpand(True)
+            picture.set_halign(Gtk.Align.FILL)
+            picture.set_valign(Gtk.Align.FILL)
             picture.connect("draw", self._draw_backdrop, image)
             self.stage.add(picture)
         self.canvas.set_halign(Gtk.Align.FILL)
@@ -3200,9 +3260,9 @@ class SchematicView(Gtk.ScrolledWindow):
             self.round(context, left, top, width, height, 2)
             context.fill()
             if on:
-                context.set_source_rgb(0.16, 0.78, 0.36)
+                context.set_source_rgb(0.10, 0.68, 0.30)
             else:
-                context.set_source_rgb(0.20, 0.23, 0.26)
+                context.set_source_rgb(0.84, 0.20, 0.20)
             self.round(context, left + 1, top + 1, width - 2, height - 2, 2)
             context.fill()
         else:
@@ -3680,7 +3740,7 @@ class ScopeWindow(WaveViewer):
         wave = WaveData(title, [], divider=500)
         WaveViewer.__init__(self, app, title, wave,
                             width=960, height=600,
-                            footer="点“添加通道…”选择要录波的变量，再点“开始录波”。")
+                            footer="点“编辑通道…”选择要录波的变量，再点“开始录波”。")
 
     # -- toolbar ---------------------------------------------------------
     def build_view_toolbar(self):
@@ -3692,43 +3752,67 @@ class ScopeWindow(WaveViewer):
         self.record_button = Gtk.Button()
         self.record_button.connect("clicked", self.toggle_recording)
         bar.pack_start(self.record_button, False, False, 0)
-        add = Gtk.Button(label="添加通道…")
+        add = Gtk.Button(label="编辑通道…")
+        add.set_tooltip_text("勾选或取消要录波的通道")
         add.connect("clicked", lambda _b: self.pick_channels())
         bar.pack_start(add, False, False, 0)
         clear = Gtk.Button(label="清空")
         clear.connect("clicked", lambda _b: self.clear_wave())
         bar.pack_start(clear, False, False, 0)
 
-        # The drive records the block itself; these are the settings the
-        # original scope window exposes before a capture starts.
-        group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        label = Gtk.Label(label="采样长度")
-        label.get_style_context().add_class("hint")
-        group.pack_start(label, False, False, 0)
-        self.length_spin = Gtk.SpinButton.new_with_range(2, 1024, 1)
-        self.length_spin.set_value(200)
-        self.length_spin.set_tooltip_text("每次从设备取回的采样点数（原版默认 200）")
-        group.pack_start(self.length_spin, False, False, 0)
-        label = Gtk.Label(label="分频")
-        label.get_style_context().add_class("hint")
-        group.pack_start(label, False, False, 0)
-        self.divider_spin = Gtk.SpinButton.new_with_range(1, 1000, 1)
-        self.divider_spin.set_value(1)
-        self.divider_spin.set_tooltip_text("设备侧采样分频；1 为设备的基础采样率（原版默认 1）")
-        group.pack_start(self.divider_spin, False, False, 0)
-        self.mode_combo = Gtk.ComboBoxText()
-        self.mode_combo.append("continuous", "连续")
-        self.mode_combo.append("single", "单次")
-        self.mode_combo.set_active_id("continuous")
-        self.mode_combo.set_tooltip_text("连续：每采完一段立即刷新下一段；单次：采一段后停止")
-        self.mode_combo.connect("changed", self._mode_changed)
-        group.pack_start(self.mode_combo, False, False, 0)
-        bar.pack_end(group, False, False, 0)
+        # Length, divider and mode live in a small dialog, like the FTP button
+        # on the fault page, instead of taking over the top row.
+        self.sample_button = Gtk.Button(label="采样配置…")
+        self.sample_button.set_tooltip_text("采样长度、分频与连续/单次模式")
+        self.sample_button.connect("clicked", lambda _b: self.edit_sampling())
+        bar.pack_end(self.sample_button, False, False, 0)
         self.refresh_recording_ui()
         return bar
 
-    def _mode_changed(self, combo):
-        self.single = combo.get_active_id() == "single"
+    def current_config(self):
+        if not self.channels:
+            return None
+        session = self.channels[0][0]
+        return load_scope_config(profile_dir(self.app.root, session.profile),
+                                 session.profile, session.side)
+
+    def edit_sampling(self):
+        config = self.current_config()
+        dialog = Gtk.Dialog(title="采样配置", parent=self.get_toplevel(), modal=True)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "确定", Gtk.ResponseType.OK)
+        dialog.set_default_size(380, 230)
+        box = dialog.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(10)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        length = Gtk.SpinButton.new_with_range(
+            2, max(2, config.max_length if config else 1024), 1)
+        length.set_value(self.length)
+        divider = Gtk.SpinButton.new_with_range(1, 1000, 1)
+        divider.set_value(self.divider)
+        mode = Gtk.ComboBoxText()
+        mode.append("continuous", "连续")
+        mode.append("single", "单次")
+        mode.set_active_id("single" if self.single else "continuous")
+        for row, (label, widget) in enumerate((("采样长度", length),
+                                               ("采样分频", divider),
+                                               ("运行模式", mode))):
+            grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        note = Gtk.Label(label="采样长度是每次从设备取回的点数；分频 1 为设备的基础采样率。", xalign=0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("card-note")
+        box.pack_start(note, False, False, 0)
+        dialog.show_all()
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.length = max(2, int(length.get_value()))
+            self.divider = max(1, int(divider.get_value()))
+            self.single = mode.get_active_id() == "single"
+            self.wave.divider = 500 * self.divider
+            self.footer.set_text("采样配置：{} 点 / 分频 {}{}".format(
+                self.length, self.divider, " · 单次" if self.single else " · 连续"))
+        dialog.destroy()
 
     def refresh_recording_ui(self):
         if not hasattr(self, "record_button"):
@@ -3760,12 +3844,10 @@ class ScopeWindow(WaveViewer):
                 config.analog_count))
             return
         self.config = config
-        self.length_spin.set_range(2, max(2, config.max_length))
-        self.length = max(2, min(int(self.length_spin.get_value()), config.max_length))
-        self.divider = max(1, int(self.divider_spin.get_value()))
+        self.length = max(2, min(self.length, config.max_length))
+        self.divider = max(1, self.divider)
         # The drive's base sample period is 500 us; the divider multiplies it.
         self.wave.divider = 500 * self.divider
-        self.single = self.mode_combo.get_active_id() == "single"
         self.clear_wave()
         self.recording = True
         self.stop_event.clear()
@@ -4069,12 +4151,18 @@ class FaultWindow(WaveViewer):
 
     def device_definition(self):
         """The .dev this FLT was recorded from, for English channel tags."""
-        choices = profiles_for(self.fault.device)
+        name = self.fault.device
+        if name in ("afe", "inu"):
+            # A record carries only the side; the model comes from the folder.
+            choices = [item for item in PROFILES if item.key == self.profile_key]
+            side = name
+        else:
+            choices = profiles_for(name)
+            side = "inu" if name.startswith("inu") else "afe"
         if not choices:
             return None
-        chosen = getattr(self.app, "model_choice", {}).get(self.fault.device)
+        chosen = getattr(self.app, "model_choice", {}).get(name)
         profile = next((item for item in choices if item.key == chosen), choices[0])
-        side = "inu" if self.fault.device.startswith("inu") else "afe"
         try:
             return load_device(device_file(self.app.root, profile, side))
         except (OSError, ValueError, KeyError):
