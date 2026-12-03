@@ -28,9 +28,9 @@ from observer_data import load_debug, load_device, load_fault, load_parameters, 
 import fault_codes  # noqa: E402
 from observer_ftp import (FaultClient, FaultError, ftp_settings, load_settings,  # noqa: E402
                           remember_ftp, save_settings)
-from observer_link import (CommandTemplate, diagnose_network, discover_devices,  # noqa: E402
-                           list_discovery_interfaces, parse_hex_text, read_variables,
-                           send_command)
+from observer_link import (SYSTEM_CLOCK, SYSTEM_GATEWAY_RESET, clock_words, diagnose_network,
+                           discover_devices, list_discovery_interfaces, parse_clock,
+                           read_variables, write_request, write_variables)
 from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # noqa: E402
                            fmt_value, wave_from_fault, wave_from_scope)
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
@@ -39,7 +39,7 @@ from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  
 NET = threading.Lock()
 
 APP_NAME = "Observer"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.6.0"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -1426,136 +1426,23 @@ def hex_bytes(data):
     return " ".join("{:02X}".format(byte) for byte in data)
 
 
-def load_command_frames():
-    """Command frame layouts learned from captured original command frames."""
-    frames = load_settings().get("command_frames", {})
-    result = {}
-    if not isinstance(frames, dict):
-        return result
-    for key, value in frames.items():
-        try:
-            result[str(key)] = CommandTemplate.from_setting(value)
-        except ValueError:
-            continue
-    return result
-
-
-def save_command_frame(device, template):
-    data = load_settings()
-    frames = data.get("command_frames")
-    if not isinstance(frames, dict):
-        frames = {}
-    frames[str(device)] = template.as_setting()
-    data["command_frames"] = frames
-    save_settings(data)
-
-
-class CommandFrameDialog(Gtk.Dialog):
-    """Learn the command frame layout from one captured original frame."""
-
-    def __init__(self, parent, device, address):
-        Gtk.Dialog.__init__(self, title="命令帧校准 : {}".format(device),
-                            parent=parent, modal=True)
-        self.device = device
-        self.template = None
-        self.set_default_size(760, 560)
-        self.add_button("关闭（Close）", Gtk.ResponseType.CLOSE)
-        box = self.get_content_area()
-        box.set_border_width(12)
-        box.set_spacing(8)
-
-        intro = Gtk.Label(xalign=0)
-        intro.set_line_wrap(True)
-        intro.set_text(
-            "读数据用的协议已经按现场抓包逐字节核对过；原版程序按下操作按钮时发出的写命令帧，"
-            "目前还没有抓包依据。猜测的格式可能被设备当成别的命令执行，所以这里不猜。\n\n"
-            "做法：在运行原版程序的电脑上执行 capture\\Capture-Observer.cmd 抓包，"
-            "在机组允许调试的状态下点一次与下面地址对应的按钮，然后在 Wireshark 里选中那一帧，"
-            "右键 Copy → as Hex Dump，粘贴到下面。程序只学习帧的结构，之后每个按钮只替换"
-            "序号、命令地址和数值。每个机型（网侧、机侧）各校准一次即可。")
-        box.pack_start(intro, False, False, 0)
-
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        top.pack_start(Gtk.Label(label="命令地址", xalign=0), False, False, 0)
-        self.address_entry = Gtk.Entry()
-        self.address_entry.set_width_chars(10)
-        self.address_entry.set_text("0x{:04X}".format(address))
-        top.pack_start(self.address_entry, False, False, 0)
-        top.pack_start(Gtk.Label(label="数值宽度", xalign=0), False, False, 0)
-        self.size_combo = Gtk.ComboBoxText()
-        self.size_combo.append("2", "2 字节")
-        self.size_combo.append("4", "4 字节")
-        self.size_combo.set_active_id("2")
-        top.pack_start(self.size_combo, False, False, 0)
-        learn = Gtk.Button(label="学习并保存")
-        learn.connect("clicked", lambda _b: self.learn())
-        top.pack_start(learn, False, False, 0)
-        box.pack_start(top, False, False, 0)
-
-        caption = Gtk.Label(label="命令报文（十六进制，可直接粘贴 Wireshark 的 Hex Dump）", xalign=0)
-        caption.get_style_context().add_class("hint")
-        box.pack_start(caption, False, False, 0)
-        self.view = Gtk.TextView()
-        self.view.set_monospace(True)
-        self.view.set_wrap_mode(Gtk.WrapMode.WORD)
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scroller.add(self.view)
-        box.pack_start(scroller, True, True, 0)
-
-        self.status = Gtk.Label(xalign=0)
-        self.status.set_line_wrap(True)
-        self.status.get_style_context().add_class("hint")
-        box.pack_start(self.status, False, False, 0)
-
-        self.saved = load_command_frames().get(device)
-        if self.saved is not None:
-            self.status.set_text("已保存的布局：帧长 {} 字节，命令地址在第 {} 字节，数值 {} 字节。"
-                                 .format(self.saved.length, self.saved.address_offset + 1,
-                                         self.saved.value_size))
-        self.show_all()
-
-    def text(self):
-        buffer = self.view.get_buffer()
-        return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
-
-    def learn(self):
-        try:
-            data = parse_hex_text(self.text())
-            address = int(self.address_entry.get_text().strip(), 16)
-            size = int(self.size_combo.get_active_id() or 2)
-            template = CommandTemplate.learn(data, address, size)
-        except (TypeError, ValueError) as error:
-            self.status.set_text("无法学习：{}".format(error))
-            return
-        try:
-            save_command_frame(self.device, template)
-        except OSError as error:
-            self.status.set_text("无法保存设置：{}".format(error))
-            return
-        self.template = template
-        self.status.set_text(
-            "已保存：帧长 {} 字节，命令地址在第 {} 字节，数值 {} 字节。\n"
-            "现在可以回到调试界面按下命令按钮，程序只替换序号、地址和数值。"
-            .format(template.length, template.address_offset + 1, template.value_size))
-
-
 class CommandConfirmDialog(Gtk.Dialog):
     """Show the exact frame that will be sent to a running converter."""
 
-    def __init__(self, parent, label, device, address, value, template):
+    def __init__(self, parent, label, target, items, packet):
         Gtk.Dialog.__init__(self, title="下发命令 : {}".format(label), parent=parent, modal=True)
-        self.set_default_size(620, 300)
+        self.set_default_size(640, 320)
         self.add_button("取消（Cancel）", Gtk.ResponseType.CANCEL)
         self.add_button("发送（Send）", Gtk.ResponseType.OK)
-        self.packet = template.build(0, address, value)
         box = self.get_content_area()
         box.set_border_width(12)
         box.set_spacing(8)
 
         grid = Gtk.Grid(column_spacing=12, row_spacing=6)
-        rows = (("命令", label), ("目标设备", device), ("命令地址", "0x{:04X}".format(address)),
-                ("下发数值", str(value)), ("帧长度", "{} 字节".format(template.length)))
+        rows = [("命令", label), ("目标设备", target),
+                ("寄存器", "、".join("0x{:04X}".format(address) for address, _v in items)),
+                ("下发数值", "、".join(str(value) for _a, value in items)),
+                ("帧长度", "{} 字节".format(len(packet)))]
         for row, (name, text) in enumerate(rows):
             grid.attach(Gtk.Label(label=name, xalign=0), 0, row, 1, 1)
             value_label = Gtk.Label(label=text, xalign=0)
@@ -1563,16 +1450,20 @@ class CommandConfirmDialog(Gtk.Dialog):
             grid.attach(value_label, 1, row, 1, 1)
         box.pack_start(grid, False, False, 0)
 
-        frame = Gtk.Label(label=hex_bytes(self.packet), xalign=0)
+        caption = Gtk.Label(label="报文（序号在发送时随机生成，其余字节固定）", xalign=0)
+        caption.get_style_context().add_class("hint")
+        box.pack_start(caption, False, False, 0)
+        frame = Gtk.Label(label=hex_bytes(packet), xalign=0)
         frame.set_line_wrap(True)
         frame.set_selectable(True)
+        frame.set_monospace(True)
         frame.get_style_context().add_class("value")
         box.pack_start(frame, False, False, 0)
 
         warning = Gtk.Label(xalign=0)
         warning.set_line_wrap(True)
-        warning.set_text("这是对变频器实际下发的命令帧，请确认机组处于允许调试的状态。"
-                         "序号在发送时随机生成，其余字节与校准学到的布局一致。")
+        warning.set_text("这是对变频器实际下发的命令帧，请确认机组处于允许调试的状态；"
+                         "网关没有回显时程序会明确报错，不会当成成功。")
         warning.get_style_context().add_class("hint")
         box.pack_start(warning, False, False, 0)
         self.show_all()
@@ -1625,7 +1516,7 @@ class DebugWindow(MdiChild):
             button.connect("toggled", self._switch_view, name)
             header.pack_start(button, False, False, 0)
             self.view_buttons.append((name, button))
-        badge = Gtk.Label(label="参数只读")
+        badge = Gtk.Label(label="参数只读 · 命令可下发")
         badge.get_style_context().add_class("pill")
         header.pack_end(badge, False, False, 6)
         self.clock = Gtk.Label(label="")
@@ -1706,7 +1597,7 @@ class DebugWindow(MdiChild):
             actions = [item for item in self.layout.items
                        if item["device"].lower() == device and item["class"] in ("button", "inputbutton")]
             if actions:
-                buttons = card("手动操作", "首次使用先校准命令帧")
+                buttons = card("手动操作", "下发前会显示完整报文并确认")
                 flow = Gtk.FlowBox()
                 flow.set_selection_mode(Gtk.SelectionMode.NONE)
                 flow.set_max_children_per_line(3)
@@ -1715,7 +1606,7 @@ class DebugWindow(MdiChild):
                 for item in actions:
                     text = item.get("text") or item.get("name", "")
                     button = Gtk.Button(label=text)
-                    button.set_tooltip_text("下发“{}”；首次使用需要先校准命令帧".format(text))
+                    button.set_tooltip_text("下发“{}”（会先显示报文并要求确认）".format(text))
                     button.connect("clicked", lambda _b, it=item: self.run_command(it))
                     flow.add(button)
                 buttons.pack_start(flow, False, False, 0)
@@ -1782,7 +1673,7 @@ class DebugWindow(MdiChild):
         button = Gtk.Button(label=text)
         button.set_relief(Gtk.ReliefStyle.NONE)
         button.get_style_context().add_class("action")
-        button.set_tooltip_text("下发“{}”；首次使用需要先校准命令帧".format(text))
+        button.set_tooltip_text("下发“{}”（会先显示报文并要求确认）".format(text))
         button.connect("clicked", lambda _b, it=item: self.run_command(it))
         return button
 
@@ -1897,19 +1788,39 @@ class DebugWindow(MdiChild):
             return device, None
         return device, int(found.get("address"))
 
-    def dispatch_command(self, device, address, label, value):
-        template = load_command_frames().get(device)
-        if template is None:
-            self.app.show_message("“{}”还不能下发：请先点“工具→命令帧校准…”。".format(label))
-            self.open_frame_dialog(device)
-            template = load_command_frames().get(device)
-            if template is None:
-                return
-        dialog = CommandConfirmDialog(self.app, label, device, address, value, template)
+    def dispatch_command(self, description, address, label, value):
+        """Confirm and send one write frame to a converter."""
+        found = self.command_device(description)
+        if found is None:
+            self.app.show_message("“{}”对应的设备还没搜索到，无法下发。".format(label))
+            return
+        self.send_items(found, ((int(address), int(value)),), label)
+
+    def command_device(self, description):
+        """The discovered device behind a layout item: same gateway, same side."""
+        for candidate in self.app.devices:
+            if candidate.gateway == self.gateway and candidate.description == description:
+                return candidate
+        return None
+
+    def send_items(self, found, items, label):
+        """Build, confirm and send one write frame; items is [(address, value)]."""
+        try:
+            packet = write_request(self.sequence(), found, items)
+        except ValueError as error:
+            self.app.show_message("“{}”无法下发：{}".format(label, error))
+            return
+        dialog = CommandConfirmDialog(self.app, label,
+                                      "{}/{}".format(found.gateway, found.description), items, packet)
         response = dialog.run()
         dialog.destroy()
-        if response == Gtk.ResponseType.OK:
-            self.send_and_report(label, address, value, template)
+        if response != Gtk.ResponseType.OK:
+            return
+        self.send_and_report(label, found, items)
+
+    def sequence(self):
+        self.command_sequence = (getattr(self, "command_sequence", random.randrange(65536)) + 1) & 0xFFFF
+        return self.command_sequence
 
     def send_entry(self, item, entry):
         if item is None:
@@ -1974,19 +1885,6 @@ class DebugWindow(MdiChild):
             finally:
                 self._syncing_mode = False
 
-    def open_frame_dialog(self, device):
-        address = 0
-        for item in self.layout.items:
-            if item["device"].lower() == device and item["class"] in ("button", "inputbutton"):
-                try:
-                    address = int(str(item.get("name", "0")), 16)
-                except ValueError:
-                    address = 0
-                break
-        dialog = CommandFrameDialog(self.app, device, address)
-        dialog.run()
-        dialog.destroy()
-
     def run_command(self, item):
         device = item.get("device", "").lower()
         try:
@@ -2050,33 +1948,28 @@ class DebugWindow(MdiChild):
             return None
         return result & 0xFFFF
 
-    def send_and_report(self, label, address, value, template):
-        packet = template.build(random.randrange(65536), address, value)
+    def send_and_report(self, label, found, items):
         self.app.show_message("正在下发“{}”…".format(label))
 
         def work():
             try:
                 with NET:
-                    reply = send_command(self.gateway, packet, timeout=1.5)
+                    request, reply, _device = write_variables(
+                        found.gateway, found.description, items, device=found, timeout=2.0)
             except Exception as error:  # never take the window down on a send error
-                reply, error_text = None, str(error)
+                GLib.idle_add(self.report, label, items, None, None, str(error))
             else:
-                error_text = None
-            GLib.idle_add(self.report, label, address, packet, reply, error_text)
+                GLib.idle_add(self.report, label, items, request, reply, None)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def report(self, label, address, packet, reply, error):
+    def report(self, label, items, request, reply, error):
+        registers = "、".join("0x{:04X}".format(address) for address, _value in items)
         if error:
-            text = ("“{}”（0x{:04X}）下发失败：{}\n\n发送帧：{}"
-                    .format(label, address, error, hex_bytes(packet)))
-        elif reply is None:
-            text = ("“{}”（0x{:04X}）已发送，但 1.5 秒内没有收到设备回应。\n\n发送帧：{}\n"
-                    "请核对命令帧是否与原版抓包一致，或网关地址是否正确。"
-                    .format(label, address, hex_bytes(packet)))
+            text = ("“{}”（{}）下发失败：{}".format(label, registers, error))
         else:
-            text = ("“{}”（0x{:04X}）已发送。\n\n发送帧：{}\n\n设备回应（{} 字节）：\n{}"
-                    .format(label, address, hex_bytes(packet), len(reply), hex_bytes(reply)))
+            text = ("“{}”（{}）已下发，网关回显确认。\n\n发送帧：{}\n\n回显：{}"
+                    .format(label, registers, hex_bytes(request), hex_bytes(reply)))
         self.app.show_message(text.splitlines()[0])
         dialog = Gtk.MessageDialog(parent=self.app, modal=True,
                                    message_type=Gtk.MessageType.INFO,
@@ -4257,14 +4150,13 @@ class ObserverWindow(Gtk.ApplicationWindow):
                 ("详细信息（Information）", lambda *_: self.show_info(), None))),
             ("工具（Tools）", (
                 ("调试界面（Debug）", lambda *_: self.open_debug(), None),
-                ("命令帧校准…", lambda *_: self.calibrate_frames(), None),
                 ("示波器（Scope）", lambda *_: self.open_scope(), None),
                 ("-",),
                 ("参数对比（Compare）", lambda *_: self.compare_parameters(), None),
                 ("下载参数（Download）", lambda *_: self.read_only(), None),
                 ("-",),
-                ("校时（Adjust）", lambda *_: self.read_only(), None),
-                ("网关复位（Reset）", lambda *_: self.read_only(), None))),
+                ("校时（Adjust）", lambda *_: self.adjust_clock(), None),
+                ("网关复位（Reset）", lambda *_: self.gateway_reset(), None))),
             ("窗口（Window）", (
                 ("窗口重叠（Cascade）", lambda *_: self.desktop.cascade_windows(), None),
                 ("横向平铺（Horizontal）", lambda *_: self.desktop.tile_windows(True), None),
@@ -4346,25 +4238,6 @@ class ObserverWindow(Gtk.ApplicationWindow):
         return bar
 
     # -- helpers ---------------------------------------------------------
-    def calibrate_frames(self):
-        """Command frames are per device; calibrate them from the open debug window."""
-        child = None
-        for candidate in reversed(self.desktop.children):
-            if isinstance(candidate, DebugWindow):
-                child = candidate
-                break
-        if child is None:
-            self.show_message("先打开一个调试界面，再校准命令帧。")
-            return
-        devices = []
-        for item in child.layout.items:
-            if item["class"] in ("button", "inputbutton"):
-                device = item["device"].lower()
-                if device not in devices:
-                    devices.append(device)
-        for device in devices:
-            child.open_frame_dialog(device)
-
     def show_message(self, text):
         if hasattr(self, "status"):
             self.status.set_text(text)
@@ -4844,8 +4717,46 @@ class ObserverWindow(Gtk.ApplicationWindow):
                 child.close()
 
     def read_only(self):
-        self.show_message("参数写入、校时和网关复位仍未实现（没有抓包依据）。"
-                          "调试界面的命令按钮需要先粘贴一帧原版命令报文校准。")
+        self.show_message("参数下载还没有抓包依据，为避免误写参数暂不实现。")
+
+    # -- system commands -------------------------------------------------
+    def system_target(self, device):
+        """The 机侧 side of the same converter.
+
+        Every system command in the field captures (校时, 网关复位, 复位 and the
+        control-mode writes) was addressed to device 2, the INU side, even when
+        the operator had the AFE side selected; the clock itself is shared, as
+        both sides publish the same tag 9. Keep that addressing so the frames
+        match the ones the original program sends.
+        """
+        if device is None:
+            return None
+        sibling = _sibling_description(device.description)
+        for candidate in self.devices:
+            if candidate.gateway == device.gateway and candidate.description == sibling:
+                return candidate
+        return device
+
+    def adjust_clock(self):
+        """工具 → 校时：write the PC clock into the gateway's three time words."""
+        target = self.system_target(self.selected_device())
+        if target is None:
+            self.show_message("先在设备树里选中一台变频器，再校时。")
+            return
+        words = clock_words()
+        items = tuple(zip(SYSTEM_CLOCK, words))
+        self.send_items(target, items, "校时（{}）".format(
+            "{}:{:02d}:{:02d} {:d}-{:02d}-{:02d}".format(
+                (words[1] >> 8) & 0xFF, (words[0] >> 8) & 0xFF, words[0] & 0xFF,
+                1900 + ((words[2] >> 8) & 0xFF), (words[2] & 0xFF) + 1, (words[1] >> 8) & 0xFF)))
+
+    def gateway_reset(self):
+        """工具 → 网关复位：the system register the original program writes."""
+        target = self.system_target(self.selected_device())
+        if target is None:
+            self.show_message("先在设备树里选中一台变频器，再执行网关复位。")
+            return
+        self.send_items(target, ((SYSTEM_GATEWAY_RESET, 1),), "网关复位")
 
     def compare_parameters(self):
         session = self.selected_session()

@@ -3,6 +3,7 @@
 import binascii
 from collections import Counter, namedtuple
 import ctypes
+from datetime import datetime
 import errno
 from ipaddress import IPv4Address, IPv4Network
 import fcntl
@@ -667,120 +668,143 @@ def read_variable(gateway, description, address):
     return values[address], family
 
 
-# ---------------------------------------------------------------- commands
+# ------------------------------------------------------------------ writes
 #
-# The read channel is fully evidenced by the field captures. The write frames
-# the original program sends when a debug button is pressed were never
-# captured, so a command frame is not built from guesses: the program learns
-# the layout from one captured original frame and then patches only the
-# sequence number, the command address and the value.
+# The 2026-12-03 field captures (二期 2 MW, 三期 2 MW, 三期 1.5 MW) contain
+# every command the original program can send, and they share one layout with
+# the read channel:
+#
+#   sequence | 0x8000 | family << 8 | (length - 4) | device | 2 | (address, value)…
+#
+# The fourth word is 1 for a read and 2 for a write. Every write entry carries
+# a value: two bytes wide on the 2.0 family and four on 2.0/3.15/3.20, with the
+# upper half zero. The gateway answers by echoing the whole body with the
+# 0x8000 bit cleared, so a missing echo means the frame did not get through.
+#
+# Everything the original program can drive is addressed the same way. The
+# debug layout files carry the address in the item name (0x9000, 0xB802…) and
+# the value in "value=", and the control-mode buttons carry the parameter name
+# that the .dev file resolves to an address — which is why the captured
+# 本地/远程 traffic writes 0x1082, the ParTQControlMode address of inu_v2.0.
 
-class CommandTemplate(object):
-    """Layout of one original command frame, with the target left as a hole."""
+WRITE_OPCODE = 2
+# Gateway-level system registers, in the same block as the clock (0x0010).
+SYSTEM_GATEWAY_RESET = 0x0002
+SYSTEM_CLOCK = (0x0010, 0x0011, 0x0012)
 
-    def __init__(self, frame, address_offset, value_size=2):
-        self.frame = bytes(frame)
-        self.address_offset = int(address_offset)
-        self.value_size = int(value_size)
-        if self.value_size not in (2, 4):
-            raise ValueError("命令数值只能是 2 或 4 字节。")
-        if len(self.frame) < self.address_offset + 2 + self.value_size:
-            raise ValueError("命令帧长度不足以容纳地址和数值。")
 
-    @property
-    def length(self):
-        return len(self.frame)
-
-    @classmethod
-    def learn(cls, data, address, value_size=2):
-        """Zero the command address and value so any command can reuse the frame."""
-        data = bytes(data)
-        if len(data) < 12:
-            raise ValueError("命令帧太短，至少需要 12 字节。")
-        needle = struct.pack("<H", address)
-        offset = data.find(needle, 8)
-        if offset < 0:
-            raise ValueError("报文里找不到命令地址 0x{:04X}。".format(address))
-        if len(data) < offset + 2 + value_size:
-            raise ValueError("报文在地址后面缺少 {} 字节数值。".format(value_size))
-        frame = bytearray(data)
-        frame[offset:offset + 2] = b"\x00\x00"
-        frame[offset + 2:offset + 2 + value_size] = b"\x00" * value_size
-        return cls(bytes(frame), offset, value_size)
-
-    def build(self, sequence, address, value):
+def write_request(sequence, device, items):
+    """One write frame carrying [(address, value), …] in a single datagram."""
+    if not items:
+        raise ValueError("写命令至少要有一个地址。")
+    width = 4 if device.family == 32 else 2
+    limit = 0xFFFFFFFF if width == 4 else 0xFFFF
+    payload = bytearray()
+    for address, value in items:
         if not 0 <= address <= 0xFFFF:
-            raise ValueError("命令地址超出范围。")
-        data = bytearray(self.frame)
-        struct.pack_into("<H", data, 0, int(sequence) & 0xFFFF)
-        struct.pack_into("<H", data, self.address_offset, address)
-        if self.value_size == 4:
-            struct.pack_into("<I", data, self.address_offset + 2, int(value) & 0xFFFFFFFF)
-        else:
-            struct.pack_into("<H", data, self.address_offset + 2, int(value) & 0xFFFF)
-        return bytes(data)
-
-    def as_setting(self):
-        return {"frame": binascii.hexlify(self.frame).decode("ascii"),
-                "address_offset": self.address_offset,
-                "value_size": self.value_size}
-
-    @classmethod
-    def from_setting(cls, data):
-        if not isinstance(data, dict) or "frame" not in data:
-            raise ValueError("命令帧设置不完整。")
-        try:
-            frame = binascii.unhexlify(str(data["frame"]).strip())
-            offset = int(data["address_offset"])
-            size = int(data.get("value_size", 2))
-        except (TypeError, ValueError) as error:
-            raise ValueError("命令帧设置无效。") from error
-        return cls(frame, offset, size)
+            raise ValueError("写地址超出范围。")
+        value = int(value)
+        if not -32768 <= value <= limit:
+            raise ValueError("写数值超出范围。")
+        payload += struct.pack("<H", address)
+        payload += struct.pack("<I" if width == 4 else "<H", value & limit)
+    flags = 0x8000 | (device.family << 8) | (4 + len(payload))
+    return (READ_HEADER.pack(sequence, flags, device.device_id, WRITE_OPCODE)
+            + bytes(payload))
 
 
-def parse_hex_text(text):
-    """Bytes from a pasted hex dump, a plain hex string or 0x separated bytes."""
-    text = str(text)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    dump = any(re.match(r"^[0-9a-fA-F]{4,8}\s{2}", line) for line in lines)
-    if dump:
-        data = bytearray()
-        for line in lines:
-            parts = line.split("  ")
-            if not re.match(r"^[0-9a-fA-F]{4,8}$", parts[0]):
-                continue
-            for part in parts[1:]:
-                tokens = part.split()
-                if not tokens:
-                    continue
-                if not all(re.match(r"^[0-9a-fA-F]{2}$", token) for token in tokens):
-                    break
-                data.extend(int(token, 16) for token in tokens)
-    else:
-        cleaned = re.sub(r"0x|,|;|:|\||\\x", " ", text, flags=re.IGNORECASE)
-        chunks = cleaned.split()
-        if not chunks:
-            raise ValueError("没有可解析的十六进制内容。")
-        data = bytearray()
-        for chunk in chunks:
-            if not re.match(r"^[0-9a-fA-F]+$", chunk) or len(chunk) % 2:
-                raise ValueError("“{}” 不是完整的十六进制字节。".format(chunk))
-            data.extend(binascii.unhexlify(chunk))
-    if not data:
-        raise ValueError("没有解析出任何字节。")
+def echo_of(frame):
+    """The reply the gateway sends for a write frame: the same body, no 0x8000."""
+    data = bytearray(frame)
+    flags = struct.unpack_from("<H", data, 2)[0]
+    struct.pack_into("<H", data, 2, flags & 0x7FFF)
     return bytes(data)
 
 
-def send_command(gateway, packet, timeout=1.5):
-    """Send one command frame to the gateway and return the raw reply or None."""
+def parse_write_reply(data, sequence, device, items):
+    try:
+        return bytes(data) == echo_of(write_request(sequence, device, items))
+    except ValueError:
+        return None
+
+
+def clock_words(moment=None):
+    """The three words the original program writes when 校时 is clicked.
+
+    The gateway keeps its clock in three consecutive system registers and
+    publishes the same three words as announcement tag 9. Decoding the field
+    captures against their own timestamps gives
+
+        0x0010 = (minute << 8) | second
+        0x0011 = (day << 8) | hour
+        0x0012 = ((year - 1900) << 8) | (month - 1)
+
+    and the device's tag 9 jumps to the PC's time right after each 校时, which
+    is what pins the layout down (see 报文分析.md).
+    """
+    moment = datetime.now() if moment is None else moment
+    return ((moment.minute << 8) | moment.second,
+            (moment.day << 8) | moment.hour,
+            ((moment.year - 1900) << 8) | (moment.month - 1))
+
+
+def parse_clock(words):
+    """Decode the three clock words back into minute/second/day/hour/month/year."""
+    if words is None or len(words) != 3:
+        return None
+    minute, second = (words[0] >> 8) & 0xFF, words[0] & 0xFF
+    day, hour = (words[1] >> 8) & 0xFF, words[1] & 0xFF
+    year, month = 1900 + ((words[2] >> 8) & 0xFF), (words[2] & 0xFF) + 1
+    return minute, second, day, hour, month, year
+
+
+def write_variables(gateway, description, items, device=None, timeout=2.0):
+    """Send one write frame to a converter and confirm the gateway echoed it."""
     try:
         ip = IPv4Address(gateway)
     except ValueError as error:
         raise ValueError("请输入网关的 IPv4 地址。") from error
     if ip.is_multicast or ip.is_unspecified or int(ip) == 0xFFFFFFFF:
         raise ValueError("请输入单台网关的 IPv4 地址。")
+    if device is not None and (str(ip), description.lower()) != (device.gateway, device.description):
+        raise ValueError("所选网关与搜索到的设备不匹配。")
+    items = tuple((int(address), int(value)) for address, value in items)
     peer = (str(ip), GATEWAY_PORT)
+    interface = device.interface if device is not None else None
+    if interface is None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_probe:
+            route_probe.connect(peer)
+            local_ip = route_probe.getsockname()[0]
+    else:
+        local_ip = str(interface.address)
+    sequence = SystemRandom().randrange(65536)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
-        connection.bind(("", 0))
-        connection.sendto(packet, peer)
-        return _receive(connection, time.monotonic() + timeout, peer, lambda data: data)
+        try:
+            connection.bind((local_ip, LOCAL_PORT))
+        except OSError as error:
+            if error.errno == errno.EADDRNOTAVAIL and interface is not None:
+                raise ValueError("搜索时的本机地址 {} 已不可用，请重新搜索变频器。".format(local_ip)) from error
+            raise
+        if device is None:
+            discovery = (_discovery_destination(ip, local_ip), GATEWAY_PORT)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            connection.sendto(discovery_request(sequence, local_ip))
+
+            def match_device(data):
+                found = parse_announcement(data, sequence)
+                return found if found and found.description == description.lower() else None
+
+            device = _receive(connection, time.monotonic() + 2, peer, match_device)
+            if device is None:
+                raise ValueError("网关未返回与所选设备描述匹配的发现回复。")
+            sequence = (sequence + 1) & 0xFFFF
+        request = write_request(sequence, device, items)
+        if interface is None:
+            connection.sendto(request, peer)
+        else:
+            _send_from(connection, request, peer, interface)
+        reply = _receive(connection, time.monotonic() + timeout, peer,
+                         lambda data: data if parse_write_reply(data, sequence, device, items) else None)
+        if reply is None:
+            raise ValueError("网关未确认这条写命令（{} 秒内没有回显）。".format(timeout))
+        return request, reply, device

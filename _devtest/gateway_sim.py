@@ -182,6 +182,20 @@ class Side:
         length = len(entries) + 4
         return struct.pack("<4H", sequence, (self.family << 8) | length, self.device_id, 1) + entries
 
+    def write(self, data):
+        """Apply a write frame: (address, value) pairs, value width from the family."""
+        width = 4 if self.family == 32 else 2
+        body = data[8:]
+        self.writes = getattr(self, "writes", [])
+        for offset in range(0, len(body) - 1, 2 + width):
+            address = struct.unpack_from("<H", body, offset)[0]
+            value = struct.unpack_from("<I" if width == 4 else "<H", body, offset + 2)[0]
+            self.writes.append((address, value))
+            self.values[address] = value
+            if VERBOSE:
+                print("write {} {:#06x} = {}".format(self.description, address, value), flush=True)
+        return self.writes
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -236,10 +250,18 @@ def main():
                 connection.sendto(side.announcement(sequence, local), source)
         elif len(data) >= 12 and struct.unpack_from("<H", data, 2)[0] & 0x8000:
             device_id = struct.unpack_from("<H", data, 4)[0]
+            opcode = struct.unpack_from("<H", data, 6)[0]
             for side in sides.values():
-                if side.device_id == device_id:
+                if side.device_id != device_id:
+                    continue
+                if opcode == 2:
+                    side.write(data)
+                    echo = bytearray(data)
+                    echo[3] &= 0x7F
+                    connection.sendto(bytes(echo), source)
+                else:
                     connection.sendto(side.reply(data), source)
-                    break
+                break
 
 
 if __name__ == "__main__":

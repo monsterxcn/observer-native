@@ -77,11 +77,24 @@ class ReplyTests(unittest.TestCase):
         self.assertIsNone(rejected)
         self.assertEqual(device.description, "afe_v3.15")
 
-    def test_rejects_an_unknown_sequence(self):
+    def test_unsolicited_announcement_needs_a_matching_interface(self):
+        # A gateway may announce without being asked; that frame has no pending
+        # sequence, so it is accepted only when an interface owns its subnet.
         _host, device, _interface, rejected = self.reply(
             announcement(8, address="10.9.0.5"), ("10.9.0.5", 8091))
         self.assertIsNone(device)
-        self.assertEqual(rejected, "请求编号")
+        self.assertEqual(rejected, "不在本机网段")
+
+    def test_unsolicited_announcement_is_accepted_with_a_route(self):
+        notes = []
+        host, device, interface, rejected = link._discovery_reply(
+            announcement(8, address="10.9.0.5"), ("10.9.0.5", 8091), {}, notes,
+            (self.interface,))
+        self.assertIsNone(rejected)
+        self.assertEqual(str(host), "10.9.0.5")
+        self.assertEqual(device.description, "afe_v3.15")
+        self.assertIs(interface, self.interface)
+        self.assertTrue(any("主动上报" in note for note in notes), notes)
 
     def test_rejects_a_mismatched_address(self):
         _host, device, _interface, rejected = self.reply(
@@ -153,37 +166,3 @@ class TargetTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-
-class CommandTests(unittest.TestCase):
-    def test_frame_layout_is_learned_and_rebuilt(self):
-        captured = bytes.fromhex("08000e900200010002b80100")
-        template = link.CommandTemplate.learn(captured, 0xB802)
-        self.assertEqual(template.address_offset, 8)
-        self.assertEqual(template.value_size, 2)
-        # the learned frame keeps everything except the target address and value
-        self.assertEqual(template.frame.hex(), "08000e900200010000000000")
-        built = template.build(0x1234, 0xB809, 5)
-        self.assertEqual(built, bytes.fromhex("34120e900200010009b80500"))
-
-    def test_setting_round_trip(self):
-        template = link.CommandTemplate.learn(bytes.fromhex("08000e900200010002b80100"), 0xB802)
-        again = link.CommandTemplate.from_setting(template.as_setting())
-        self.assertEqual(again.build(7, 0xB801, 1), template.build(7, 0xB801, 1))
-
-    def test_unknown_address_is_refused(self):
-        with self.assertRaises(ValueError):
-            link.CommandTemplate.learn(bytes.fromhex("08000e900200010002b80100"), 0xB801)
-
-    def test_short_frame_is_refused(self):
-        with self.assertRaises(ValueError):
-            link.CommandTemplate.learn(b"\x00\x01\x02\x03", 0xB802)
-
-    def test_hex_dump_and_plain_text_are_parsed(self):
-        dump = ("0000  08 00 0e 90 02 00 01 00  02 b8 01 00   ................")
-        self.assertEqual(link.parse_hex_text(dump), bytes.fromhex("08000e900200010002b80100"))
-        self.assertEqual(link.parse_hex_text("0x08,0x00,0x0e,0x90"), bytes.fromhex("08000e90"))
-        self.assertEqual(link.parse_hex_text("08 00 0e 90"), bytes.fromhex("08000e90"))
-
-    def test_odd_hex_is_refused(self):
-        with self.assertRaises(ValueError):
-            link.parse_hex_text("08 0 0e 90")

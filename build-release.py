@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "software"
 if not SOURCE.is_dir():
     SOURCE = ROOT.parent / "龙源变频器Observer"
-VERSION = "1.5.3"
+VERSION = "1.6.0"
 CAPTURE_VERSION = "0.1.1"
 CONTROL = """Package: observer-native
 Version: {version}
