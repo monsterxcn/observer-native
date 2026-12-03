@@ -39,7 +39,7 @@ from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  
 NET = threading.Lock()
 
 APP_NAME = "Observer"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -100,8 +100,8 @@ treeview header button:active { background-color: @canvas; box-shadow: none; }
 .mdi-title-active { background-image: none; background-color: @surface;
   border: 1px solid #cfd9ea; border-bottom: none;
   border-top-left-radius: 10px; border-top-right-radius: 10px; }
-.mdi-body { background-color: @surface; border: 1px solid @hairline;
-  border-radius: 0 0 12px 12px; box-shadow: 0 10px 30px rgba(16, 24, 40, 0.10); }
+.mdi-body { background-color: @surface; border: 1px solid #d8d8e0;
+  border-radius: 0 0 12px 12px; box-shadow: 0 2px 6px rgba(16, 24, 40, 0.10); }
 .mdi-title label { color: @ink; font-weight: 600; font-size: 13px; }
 /* The close glyph is an EventBox, not a GtkButton: the theme draws a rounded
    frame around buttons, and the title bar has to stay flat. A quiet square
@@ -241,13 +241,36 @@ def range_text(item):
             fmt_number(high) if isinstance(high, (int, float)) else str(high or ""))
 
 
+def _sibling_description(description):
+    """afe_v2.0 <-> inu_v2.0: the two sides of one physical converter."""
+    description = str(description)
+    if description.lower().startswith("inu_"):
+        return "afe_" + description[4:]
+    if description.lower().startswith("afe_"):
+        return "inu_" + description[4:]
+    return description
+
+
+def profile_label(key):
+    for profile in PROFILES:
+        if profile.key == key:
+            return "{}（{}）".format(profile.label, profile.release)
+    return key
+
+
 # ---------------------------------------------------------------- icons
 
-def make_icon(kind):
-    """Draw the 16x16 tree icons (gateway / AFE / INU)."""
+def make_icon(kind, size=16):
+    """Draw the tree icons (gateway / AFE / INU) at any size.
+
+    Everything below is laid out on a 16x16 grid; a larger icon only scales
+    that grid, so the shapes stay identical from the tree to the about window.
+    """
     import cairo
-    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 16, 16)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
     context = cairo.Context(surface)
+    if size != 16:
+        context.scale(size / 16.0, size / 16.0)
     context.set_line_width(1)
     if kind == "gateway":
         context.set_source_rgb(0.24, 0.30, 0.38)
@@ -292,8 +315,13 @@ class MdiChild(Gtk.Box):
         self.maximized = False
         self.removed = False
         self._drag = None
+        self._drag_pending = None
+        self._drag_timer = None
         self._resize = None
         self._edge = None
+        self._edge_pending = None
+        self._edge_timer = None
+        self.styled_active = None
         self.min_width = 260
         self.min_height = 160
         self.set_size_request(width, height)
@@ -418,10 +446,27 @@ class MdiChild(Gtk.Box):
         if "n" in edge:
             new_height = max(self.min_height, height - dy)
             y = top + height - new_height
-        self.desktop.set_child_geometry(self, x, y, new_width, new_height)
+        # A pointer moves far faster than the window tree can be laid out again.
+        # Coalesce the intermediate positions into ~60 updates a second; without
+        # this every motion event re-allocated the whole desktop, which is what
+        # made dragging a window feel like a slideshow.
+        self._edge_pending = (x, y, new_width, new_height)
+        if self._edge_timer is None:
+            self._edge_timer = GLib.timeout_add(16, self._apply_edge)
         return True
 
+    def _apply_edge(self):
+        self._edge_timer = None
+        pending, self._edge_pending = self._edge_pending, None
+        if pending is not None and not self.removed:
+            self.desktop.set_child_geometry(self, *pending)
+        return False
+
     def _edge_release(self, _widget, _event):
+        if self._edge_timer is not None:
+            GLib.source_remove(self._edge_timer)
+            self._edge_timer = None
+        self._apply_edge()
         self._edge = None
         return False
 
@@ -471,10 +516,25 @@ class MdiChild(Gtk.Box):
         if self._drag is None:
             return False
         x0, y0, left, top = self._drag
-        self.desktop.move_child(self, int(left + event.x_root - x0), int(top + event.y_root - y0))
+        self._drag_pending = (int(left + event.x_root - x0), int(top + event.y_root - y0))
+        # Moving a window re-lays out the whole desktop; 60 updates a second is
+        # smooth to the eye and leaves the main loop room to breathe.
+        if self._drag_timer is None:
+            self._drag_timer = GLib.timeout_add(16, self._apply_drag)
         return True
 
+    def _apply_drag(self):
+        self._drag_timer = None
+        pending, self._drag_pending = self._drag_pending, None
+        if pending is not None and not self.removed:
+            self.desktop.move_child(self, *pending)
+        return False
+
     def _release(self, _widget, _event):
+        if self._drag_timer is not None:
+            GLib.source_remove(self._drag_timer)
+            self._drag_timer = None
+        self._apply_drag()
         self._drag = None
         return False
 
@@ -549,15 +609,19 @@ class MdiDesktop(Gtk.EventBox):
         return child
 
     def raise_child(self, child):
-        if self.active is child:
+        if self.active is child and self.fixed.get_children()[-1:] == [child]:
             return
         if child in self.coords:
             x, y = self.coords[child]
             self.fixed.remove(child)
             self.fixed.put(child, x, y)
-            child.show_all()
+            # The subtree is already realized; re-showing all of it on every
+            # click walked thousands of widgets and made the desktop stutter.
         for item in self.children:
-            item._style(item is child)
+            wanted = item is child
+            if getattr(item, "styled_active", None) is not wanted:
+                item.styled_active = wanted
+                item._style(wanted)
         self.active = child
 
     def position_of(self, child):
@@ -908,26 +972,124 @@ class DiagnoseDialog(Gtk.Dialog):
         clipboard.store()
 
 
+def info_rows(title, rows):
+    """A card of label/value rows, the same shape everywhere in the program."""
+    box = card(title)
+    grid = Gtk.Grid(column_spacing=12, row_spacing=9)
+    grid.set_hexpand(True)
+    for index, (key, value) in enumerate(rows):
+        label = Gtk.Label(label=key, xalign=0)
+        label.get_style_context().add_class("hint")
+        label.set_size_request(76, -1)
+        text = Gtk.Label(label=value, xalign=0)
+        text.set_selectable(True)
+        text.set_line_wrap(True)
+        text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        text.set_max_width_chars(30)
+        grid.attach(label, 0, index, 1, 1)
+        grid.attach(text, 1, index, 1, 1)
+    box.pack_start(grid, False, False, 0)
+    return box
+
+
 class AboutDialog(Gtk.Dialog):
+    """About window, rebuilt in the program's own visual language."""
+
     def __init__(self, parent, version):
         Gtk.Dialog.__init__(self, title="关于", parent=parent, modal=True)
         self.set_resizable(False)
-        self.add_buttons("确定（Enter）", Gtk.ResponseType.OK)
-        box = self.get_content_area()
-        box.set_border_width(12)
-        grid = Gtk.Grid(column_spacing=12)
-        logo = Gtk.Image.new_from_pixbuf(make_icon("gateway"))
-        grid.attach(logo, 0, 0, 1, 1)
-        frame = Gtk.Frame()
-        inner = Gtk.Grid(column_spacing=10, row_spacing=8, margin=10)
-        rows = (("名称:", APP_NAME), ("版本:", version), ("授权:", "国电龙源电气有限公司"),
-                ("作者:", "苏哲侃"), ("版权:", "国电龙源电气有限公司"))
-        for index, (key, value) in enumerate(rows):
-            inner.attach(Gtk.Label(label=key, xalign=0), 0, index, 1, 1)
-            inner.attach(Gtk.Label(label=value, xalign=0), 1, index, 1, 1)
-        frame.add(inner)
-        grid.attach(frame, 1, 0, 1, 1)
-        box.pack_start(grid, True, True, 0)
+        self.add_button("关闭（Enter）", Gtk.ResponseType.CLOSE)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        body.set_border_width(24)
+        self.get_content_area().pack_start(body, True, True, 0)
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        head.pack_start(Gtk.Image.new_from_pixbuf(make_icon("gateway", 52)), False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        name = Gtk.Label(xalign=0)
+        name.set_markup("<span size='x-large' weight='bold'>{}</span>".format(APP_NAME))
+        titles.pack_start(name, False, False, 0)
+        note = Gtk.Label(label="龙源变频器调试程序 · 银河麒麟原生版", xalign=0)
+        note.get_style_context().add_class("hint")
+        titles.pack_start(note, False, False, 0)
+        head.pack_start(titles, True, True, 0)
+        pill = Gtk.Label(label=version)
+        pill.get_style_context().add_class("pill")
+        pill.set_valign(Gtk.Align.START)
+        head.pack_end(pill, False, False, 0)
+        body.pack_start(head, False, False, 0)
+
+        body.pack_start(info_rows("发布信息", (
+            ("授 权", "国电龙源电气有限公司"),
+            ("作 者", "苏哲侃"),
+            ("版 权", "国电龙源电气有限公司"),
+            ("运行平台", "银河麒麟 V10 桌面（x86_64）"),
+        )), False, False, 0)
+
+        footer = Gtk.Label(xalign=0)
+        footer.set_markup("按原版 Observer 的报文格式与界面布局重写；参数与变量只读，"
+                          "写入、校时和网关复位仍由原版程序完成。")
+        footer.get_style_context().add_class("card-note")
+        footer.set_line_wrap(True)
+        body.pack_start(footer, False, False, 0)
+        self.show_all()
+
+
+class InfoDialog(Gtk.Dialog):
+    """Device information: what the gateway announced, and what file backs it."""
+
+    def __init__(self, parent, session, device):
+        Gtk.Dialog.__init__(self, title="详细信息", parent=parent, modal=True)
+        self.set_default_size(660, 330)
+        self.add_button("关闭", Gtk.ResponseType.CLOSE)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        body.set_border_width(20)
+        self.get_content_area().pack_start(body, True, True, 0)
+
+        side = "AFE 网侧" if session.side == "afe" else "INU 机侧"
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        head.pack_start(Gtk.Image.new_from_pixbuf(make_icon(session.side, 44)), False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        name = Gtk.Label(xalign=0)
+        name.set_markup("<span size='large' weight='bold'>{}</span>".format(session.description))
+        titles.pack_start(name, False, False, 0)
+        subtitle = Gtk.Label(label="{} · 网关 {} · 序列号 {}".format(
+            side, session.gateway, device.serial or "—"), xalign=0)
+        subtitle.get_style_context().add_class("hint")
+        titles.pack_start(subtitle, False, False, 0)
+        head.pack_start(titles, True, True, 0)
+        pill = Gtk.Label(label=session.profile.label)
+        pill.get_style_context().add_class("pill")
+        pill.set_valign(Gtk.Align.START)
+        head.pack_end(pill, False, False, 0)
+        body.pack_start(head, False, False, 0)
+
+        columns = Gtk.Grid(column_spacing=14, row_spacing=14)
+        columns.set_column_homogeneous(True)
+        columns.set_valign(Gtk.Align.START)
+        columns.attach(info_rows("设备", (
+            ("设备名称", session.description),
+            ("设备说明", session.description),
+            ("网关地址", session.gateway),
+            ("网关版本", device.firmware or "—"),
+            ("序列号", device.serial or "—"),
+            ("数据宽度", "{} 位".format(session.family)),
+        )), 0, 0, 1, 1)
+        columns.attach(info_rows("设备定义", (
+            ("机 型", session.profile.label),
+            ("版本", session.profile.release),
+            ("定义文件", session.path.name),
+            ("参数个数", str(len(session.definition.parameters))),
+            ("变量个数", str(len(session.definition.variables))),
+            ("所在目录", "{}/devices".format(session.path.parent.parent.name)),
+        )), 1, 0, 1, 1)
+        body.pack_start(columns, False, False, 0)
+
+        footer = Gtk.Label(label="机型由「其它 → 2 MW 机型对应…」切换，切换后本页与故障手册同步更新。",
+                           xalign=0)
+        footer.get_style_context().add_class("card-note")
+        footer.set_line_wrap(True)
+        body.pack_start(footer, False, False, 0)
         self.show_all()
 
 
@@ -2773,11 +2935,17 @@ class SchematicView(Gtk.ScrolledWindow):
         self.window = window
         # The scene scales to whatever the panel leaves, so never scroll it.
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+        # The bitmap is a template, not the window's size: without this the
+        # 1170-pixel background image made the debug window open wider than the
+        # desktop and pushed the operation column off the right edge.
+        self.set_propagate_natural_width(False)
+        self.set_propagate_natural_height(False)
+        self.set_size_request(240, 200)
         self.canvas = Gtk.DrawingArea()
         image = window.image
         width = image.get_width() if image else 900
         height = image.get_height() if image else 520
-        self.canvas.set_size_request(width, height)
+        self.canvas.set_size_request(min(width, 320), min(height, 220))
         self.canvas.connect("draw", self.draw)
         self.stage = Gtk.Overlay()
         if image is not None:
@@ -4019,10 +4187,13 @@ class ObserverWindow(Gtk.ApplicationWindow):
         self.discovered = ()
         self.manual_devices = {}
         self.known_gateways = self.load_known_gateways()
-        self.model_choice = {}
+        # The 二期/三期 2 MW choice has to survive a restart: an operator who
+        # picked the right definition once should not have to pick it again.
+        self.model_choice = dict(load_settings().get("models", {}))
         self.interface = None
         self.local_ip = None
         self.searching = False
+        self.search_count = 0
         self.discovery_log = []
         self._rebuilding = False
         self.debug_key = None
@@ -4278,7 +4449,11 @@ class ObserverWindow(Gtk.ApplicationWindow):
     # -- discovery -------------------------------------------------------
     def auto_search(self):
         if not self.searching:
-            self.search()
+            # The unicast sweep is what finds a converter that ignores broadcast,
+            # but 254 datagrams every eight seconds would be rude on a plant
+            # network. Sweep on the first round and then about every two minutes.
+            self.search_count += 1
+            self.search(sweep=self.search_count % 15 == 1)
         return True
 
     def retry_search(self):
@@ -4287,7 +4462,7 @@ class ObserverWindow(Gtk.ApplicationWindow):
             self.search()
         return False
 
-    def search(self, *_args):
+    def search(self, *_args, sweep=True):
         if self.searching:
             return False
         self.searching = True
@@ -4302,7 +4477,8 @@ class ObserverWindow(Gtk.ApplicationWindow):
                     devices = discover_devices(timeout=2.5, trace=trace.append,
                                                interface=interface, local_ip=local_ip,
                                                targets=self.known_gateways,
-                                               on_device=lambda d: GLib.idle_add(self.device_found, d))
+                                               on_device=lambda d: GLib.idle_add(self.device_found, d),
+                                               sweep=sweep)
             except (OSError, ValueError) as exc:
                 error = str(exc)
             GLib.idle_add(self.search_done, devices, error, trace)
@@ -4650,21 +4826,7 @@ class ObserverWindow(Gtk.ApplicationWindow):
         session = self.session_for(device)
         if session is None:
             return
-        text = ("设备名称: {}\n"
-                "设备说明: {}\n"
-                "网关地址: {}\n"
-                "网关版本: {}\n"
-                "序列号: {}\n"
-                "数据宽度: {} 位\n"
-                "参数个数: {}\n"
-                "变量个数: {}\n"
-                "设备定义: {}\n"
-                "机型: {}（{}）").format(
-            session.description, session.description, session.gateway,
-            device.firmware or "-", device.serial or "-", session.family,
-            len(session.definition.parameters), len(session.definition.variables),
-            session.path.name, session.profile.label, session.profile.release)
-        dialog = TextDialog(self, "详细信息", text, 460, 300)
+        dialog = InfoDialog(self, session, device)
         if self.selftest_dir:
             dialog.show_all()
             self.selftest_dialog = dialog
@@ -4756,6 +4918,13 @@ class ObserverWindow(Gtk.ApplicationWindow):
         if not descriptions:
             self.show_message("当前没有需要区分的 2 MW 机型。")
             return
+        # Offer the selected converter's own definition first: the afe and inu
+        # sides announce separate descriptions, and picking the model for the
+        # side on screen is what the operator means.
+        selected = self.selected_device()
+        if selected is not None and selected.description in descriptions:
+            descriptions.remove(selected.description)
+            descriptions.insert(0, selected.description)
         description = descriptions[0]
         choices = profiles_for(description)
         current = None
@@ -4766,12 +4935,29 @@ class ObserverWindow(Gtk.ApplicationWindow):
         if dialog.run() == Gtk.ResponseType.OK:
             key = dialog.key()
             if self.model_choice.get(description) != key:
-                self.model_choice[description] = key
-                self.switch_model(description)
-                self.show_message("{} 已切换为 {}".format(description, key))
+                self.set_model(description, key)
+                self.show_message("{} 已切换为 {}".format(description, profile_label(key)))
             else:
-                self.show_message("{} 仍使用 {}".format(description, key))
+                self.show_message("{} 仍使用 {}".format(description, profile_label(key)))
         dialog.destroy()
+
+    def set_model(self, description, key):
+        """Store the choice for both sides of the converter and rebuild views.
+
+        afe_v2.0 and inu_v2.0 are the same physical converter; choosing 二期 or
+        三期 for one side has to apply to the other, or 详细信息 and the fault
+        manual keep showing the model the operator just replaced.
+        """
+        for name in (description, _sibling_description(description)):
+            self.model_choice[name] = key
+        data = load_settings()
+        data["models"] = dict(self.model_choice)
+        try:
+            save_settings(data)
+        except OSError:
+            pass
+        self.switch_model(description)
+        self.switch_model(_sibling_description(description))
 
     def switch_model(self, description):
         """Rebuild every open window that reads the device after its .dev changed."""

@@ -21,7 +21,16 @@ from observer_data import load_debug, load_device  # noqa: E402
 
 ALLOCATION_UNITS = struct.Struct("<HH")
 DISCOVERY_PREFIX = b"\x01\x00\x00\x00"
+IP_PKTINFO = 8
 VERBOSE = False
+
+
+def _destination(ancdata):
+    """The local address a datagram was sent to, from IP_PKTINFO."""
+    for level, kind, payload in ancdata:
+        if level == socket.IPPROTO_IP and kind == IP_PKTINFO and len(payload) >= 12:
+            return socket.inet_ntoa(payload[8:12])
+    return None
 
 # Engineering values the screen should show; everything else is synthesised.
 TARGETS = {
@@ -183,6 +192,8 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--open", action="store_true",
                         help="report the frame breaker and main contactor as open")
+    parser.add_argument("--unicast-only", action="store_true",
+                        help="ignore broadcast discovery like the v3.x firmware does")
     args = parser.parse_args()
     global VERBOSE
     VERBOSE = args.verbose
@@ -202,15 +213,23 @@ def main():
     connection = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    if args.unicast_only:
+        connection.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
     connection.bind(("", args.port))
     print("listening on UDP", args.port, flush=True)
     while True:
-        data, source = connection.recvfrom(2048)
+        data, ancdata, _flags, source = connection.recvmsg(2048, 256)
         if VERBOSE:
             print("rx", len(data), source, data[:12].hex(), flush=True)
         # A read request for four addresses is also 16 bytes long, so the
         # discovery frame is recognised by its fixed first four words, not by size.
         if len(data) == 16 and data[4:8] == DISCOVERY_PREFIX:
+            if args.unicast_only:
+                destination = _destination(ancdata) or ""
+                if destination.endswith(".255") or destination == "255.255.255.255":
+                    if VERBOSE:
+                        print("ignoring broadcast discovery to", destination, flush=True)
+                    continue
             sequence = struct.unpack_from("<H", data, 0)[0]
             local = socket.inet_aton(args.ip) if args.ip else socket.inet_aton(source[0])
             for side in sides.values():

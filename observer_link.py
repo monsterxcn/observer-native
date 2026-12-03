@@ -9,6 +9,7 @@ import fcntl
 import math
 from random import SystemRandom
 import re
+import select
 import socket
 import struct
 import time
@@ -231,9 +232,9 @@ def _discovery_reply(data, source, pending, notes=None, fallback=()):
     return host, device, interface, None
 
 
-def _send_from(connection, packet, target, interface):
+def _send_from(connection, packet, target, interface, flags=0):
     packet_info = PACKET_INFO.pack(interface.index, interface.address.packed, b"\x00" * 4)
-    connection.sendmsg([packet], [(socket.IPPROTO_IP, IP_PKTINFO, packet_info)], 0, target)
+    connection.sendmsg([packet], [(socket.IPPROTO_IP, IP_PKTINFO, packet_info)], flags, target)
 
 
 def _parse_targets(targets):
@@ -264,14 +265,31 @@ def _probe_destinations(interface, targets):
     return destinations
 
 
+def _sweep_hosts(interface):
+    """Host addresses worth a unicast probe on this interface.
+
+    Plant switches and several gateway firmwares drop broadcasts, so a converter
+    that is not already known never answers the discovery broadcast: on site only
+    the one v2.0 gateway appeared at start-up while the three v3.15 gateways
+    stayed invisible until they were typed in by hand. A /24 is 254 datagrams of
+    twenty bytes, far cheaper than a converter that cannot be reached.
+    """
+    subnet = interface.subnet
+    if subnet.prefixlen < 24:
+        # A /16 (or wider) carries tens of thousands of hosts. Sweep only the
+        # /24 around this address instead of flooding the plant network.
+        subnet = IPv4Network("{}/24".format(interface.address), strict=False)
+    return tuple(host for host in subnet.hosts() if host != interface.address)
+
+
 def discover_devices(timeout=3.0, description=None, interface=None, trace=None, local_ip=None,
-                     targets=(), on_device=None):
+                     targets=(), on_device=None, sweep=True):
     """Search from each eligible IPv4 address, or from the selected interface or address.
 
-    Besides the subnet broadcast the request is also sent to 255.255.255.255, to the
-    /24 broadcast of the local address and to every gateway listed in ``targets``.
-    The original client does the same: its capture shows the discovery broadcast but
-    also steady unicast traffic to each known gateway address.
+    Three rounds: the broadcast addresses and every gateway the operator already
+    knows, then one unicast probe per host address of each /24 (the only kind of
+    request some firmwares answer), then a reminder broadcast while the rest of
+    the window is spent listening.
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("搜索等待时间须为正数。")
@@ -291,11 +309,9 @@ def discover_devices(timeout=3.0, description=None, interface=None, trace=None, 
             trace(message)
         raise ValueError(message)
 
-    # One full probe, one reminder broadcast: a burst of 27 discovery frames
-    # can swamp a small gateway, and the caller already retries while nothing
-    # is found.
-    attempts = 2
-    sequences = SystemRandom().sample(range(65536), 4096)
+    # Sixteen sequences per sweep batch keeps a slow gateway from being hit by a
+    # wall of frames at once while still finishing a /24 in well under a second.
+    sequences = SystemRandom().sample(range(65536), 8192)
     pending = {}
     devices = {}
     received = Counter()
@@ -312,46 +328,33 @@ def discover_devices(timeout=3.0, description=None, interface=None, trace=None, 
                 trace(message)
             raise ValueError(message) from error
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # A sweep leaves one datagram per unknown neighbour queued in the kernel
+        # until its ARP lookup fails. The default 200 KB send buffer overflows
+        # after a few dozen hosts, so give the sweep room to finish.
+        try:
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+        # The socket stays non-blocking: a sweep of unknown neighbours must never
+        # stall the search while the kernel waits for ARP. Waits happen in
+        # select() instead.
+        connection.setblocking(False)
         started = time.monotonic()
-        for attempt in range(attempts):
-            # Unicast gateways are probed once per search, broadcasts on every attempt.
-            sendings = []
-            for item in interfaces:
-                if attempt == 0:
-                    destinations = _probe_destinations(item, targets)
-                else:
-                    destinations = [item.broadcast]
-                sendings.extend((item, destination) for destination in destinations)
-            for item, destination in sendings:
-                sequence = sequences.pop()
-                if trace is not None:
-                    name = "".join(character if character.isprintable() else "?" for character in item.name)
-                    trace("第 {} 次 {} {} /{}，UDP {} → {}:{}".format(
-                        attempt + 1, name, item.address, item.subnet.prefixlen,
-                        LOCAL_PORT, destination, GATEWAY_PORT))
-                try:
-                    _send_from(connection, discovery_request(sequence, item.address),
-                               (str(destination), GATEWAY_PORT), item)
-                except OSError as error:
-                    if trace is not None:
-                        trace("发送到 {} 失败，系统错误码 {}。".format(destination, error.errno))
-                    continue
-                pending[sequence] = item
+        deadline = started + timeout
 
-            deadline = started + (attempt + 1) * timeout / attempts
-            while pending:
-                if devices and len(devices) >= 2 and attempt + 1 < attempts:
-                    # Both sides of the gateway answered; the remaining attempts
-                    # only repeat the same broadcast, so stop early.
-                    break
-                remaining = deadline - time.monotonic()
+        def listen(until):
+            """Collect answers until ``until`` or until every request has a reply."""
+            while True:
+                remaining = until - time.monotonic()
                 if remaining <= 0:
-                    break
-                connection.settimeout(remaining)
+                    return
+                readable, _, _ = select.select([connection], [], [], remaining)
+                if not readable:
+                    return
                 try:
                     data, source = connection.recvfrom(2052)
-                except socket.timeout:
-                    break
+                except BlockingIOError:
+                    continue
                 received["收到"] += 1
                 host, device, reply_interface, rejected = _discovery_reply(
                     data, source, pending, notes, interfaces)
@@ -376,6 +379,56 @@ def discover_devices(timeout=3.0, description=None, interface=None, trace=None, 
                             on_device(devices[key])
                         except Exception:
                             pass
+
+        def probe(item, destination, quiet=False, nonblocking=False):
+            sequence = sequences.pop()
+            if not quiet and trace is not None:
+                name = "".join(character if character.isprintable() else "?" for character in item.name)
+                trace("{} {} {} /{}，UDP {} → {}:{}".format(
+                    "单播" if destination not in (item.broadcast, LIMITED_BROADCAST) else "广播",
+                    name, item.address, item.subnet.prefixlen, LOCAL_PORT, destination, GATEWAY_PORT))
+            try:
+                _send_from(connection, discovery_request(sequence, item.address),
+                           (str(destination), GATEWAY_PORT), item,
+                           socket.MSG_DONTWAIT if nonblocking else 0)
+            except OSError as error:
+                if not quiet and trace is not None:
+                    trace("发送到 {} 失败，系统错误码 {}。".format(destination, error.errno))
+                return False
+            pending[sequence] = item
+            return True
+
+        # Round 1: the broadcast addresses and every gateway already known.
+        for item in interfaces:
+            for destination in _probe_destinations(item, targets):
+                probe(item, destination)
+        listen(min(deadline, time.monotonic() + timeout * 0.3))
+
+        # Round 2: one unicast request per host address. A gateway that ignores
+        # broadcast still answers here, which is what makes an unseen converter
+        # show up on the first start. Sends are non-blocking and paced: a full
+        # /24 of unknown neighbours otherwise stalls the socket on ARP.
+        sweep = [(item, host) for item in interfaces for host in _sweep_hosts(item)] if sweep else []
+        failed = []
+        for index in range(0, len(sweep), 16):
+            for item, host in sweep[index:index + 16]:
+                if not probe(item, host, quiet=True, nonblocking=True):
+                    failed.append((item, host))
+            listen(min(deadline, time.monotonic() + 0.01))
+        # A datagram dropped while the neighbour table was busy gets one more
+        # chance; the failed lookup is cached, so the retry is immediate.
+        for item, host in failed[:256]:
+            probe(item, host, quiet=True, nonblocking=True)
+            listen(min(deadline, time.monotonic() + 0.005))
+        if trace is not None and sweep:
+            trace("已向 {} 个单播地址逐个发送搜索请求{}。".format(
+                len(sweep), "，其中 {} 个重发一次".format(min(len(failed), 256)) if failed else ""))
+
+        # Round 3: a reminder broadcast, then keep the socket open for the rest
+        # of the window so a slow gateway still lands in this search.
+        for item in interfaces:
+            probe(item, item.broadcast)
+        listen(deadline)
 
     if trace is not None:
         rejected = ["{} {} 个".format(reason, count) for reason, count in sorted(received.items())

@@ -15,12 +15,25 @@ DATA = Path(__file__).resolve().parent / "data" / "fault_codes.json"
 DEFAULT_MANUAL = "new"
 
 
-@lru_cache(maxsize=1)
-def load() -> dict:
+@lru_cache(maxsize=4)
+def _load(stamp: int) -> dict:
     try:
         return json.loads(DATA.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"manuals": {}, "profiles": {}, "codes": {}}
+
+
+def load() -> dict:
+    """Read the manual transcription, re-reading it when the file changes.
+
+    An operator who edits data/fault_codes.json must see the new text without
+    reinstalling the program, so the cache key is the file's modification time.
+    """
+    try:
+        stamp = DATA.stat().st_mtime_ns
+    except OSError:
+        return {"manuals": {}, "profiles": {}, "codes": {}}
+    return _load(stamp)
 
 
 def manual_for(profile_key: str) -> str:
