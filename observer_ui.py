@@ -24,10 +24,12 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
-from observer_data import load_debug, load_device, load_fault, load_parameters, load_scope  # noqa: E402
+from observer_data import (load_debug, load_device, load_fault, load_parameters,  # noqa: E402
+                           load_scope, write_scope)
 import fault_codes  # noqa: E402
 from observer_ftp import (FaultClient, FaultError, ftp_settings, load_settings,  # noqa: E402
-                          remember_ftp, save_settings)
+                          recording_dir, remember_ftp, remember_recording_dir,
+                          save_settings)
 from observer_link import (SYSTEM_CLOCK, SYSTEM_GATEWAY_RESET, clock_words, diagnose_network,
                            discover_devices, list_discovery_interfaces, parse_clock,
                            read_variables, write_request, write_variables)
@@ -39,7 +41,7 @@ from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  
 NET = threading.Lock()
 
 APP_NAME = "Observer"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -102,6 +104,20 @@ treeview header button:active { background-color: @canvas; box-shadow: none; }
   border-top-left-radius: 10px; border-top-right-radius: 10px; }
 .mdi-body { background-color: @surface; border: 1px solid #d8d8e0;
   border-radius: 0 0 12px 12px; box-shadow: 0 2px 6px rgba(16, 24, 40, 0.10); }
+/* The body paints the rounded frame. Every pane inside it is transparent, so
+   the bottom corners stay round instead of being squared off by the last
+   treeview, scroller or footer strip. */
+.mdi-body box, .mdi-body paned, .mdi-body stack, .mdi-body viewport,
+.mdi-body scrolledwindow, .mdi-body treeview.view { background-color: transparent; }
+.mdi-body .card, .mdi-body .pill, .mdi-body .mdi-close { background-color: @surface; }
+.mdi-body .pill { background-color: @accent-soft; }
+/* A footer label paints its own rectangle, which squared off the body's
+   rounded bottom corners on the recorder and fault windows. */
+.mdi-body .footer { background-color: transparent; }
+/* A splitter is a hairline, not a painted grey column between the panes. */
+paned > separator { background-color: @hairline; min-width: 1px; min-height: 1px;
+  box-shadow: none; }
+paned { background-color: @surface; }
 .mdi-title label { color: @ink; font-weight: 600; font-size: 13px; }
 /* The close glyph is an EventBox, not a GtkButton: the theme draws a rounded
    frame around buttons, and the title bar has to stay flat. A quiet square
@@ -122,8 +138,14 @@ entry { border-radius: 8px; border: 1px solid @hairline; padding: 6px 10px; back
 entry:focus { border-color: #9ec3ff; box-shadow: 0 0 0 3px @accent-soft; }
 combobox button { border-radius: 8px; padding: 5px 10px; }
 checkbutton { padding: 2px 0; }
-scrollbar slider { background-color: #d2d2d7; border-radius: 999px; min-width: 8px; min-height: 8px; }
-scrollbar slider:hover { background-color: #b4b4bb; }
+/* One scrollbar everywhere: a thin handle on the pane it belongs to. A painted
+   trough turned into a grey column that ate the neighbouring pane's space. */
+scrollbar { background-color: transparent; border: none; }
+scrollbar trough { background-color: transparent; border: none; box-shadow: none; }
+scrollbar slider { background-color: #ceced5; border-radius: 999px;
+  min-width: 6px; min-height: 24px; margin: 2px 3px; }
+scrollbar slider:hover { background-color: #a9a9b2; }
+scrollbar slider:active { background-color: #8e8e98; }
 
 .card { background-color: @surface; border: 1px solid @hairline; border-radius: 12px; padding: 12px 14px; }
 .card-title { color: @ink-soft; font-size: 12px; font-weight: 700; }
@@ -157,6 +179,19 @@ treeview.sidebar.view:selected { background-color: @accent-soft; color: #0b4fb3;
 .channel-list row { border-radius: 8px; padding: 2px 0; }
 .channel-list row:selected { background-color: @accent-soft; }
 .channel-list row:hover { background-color: #f5f5f7; }
+/* The theme turns selected labels white; on the pale blue selection that made
+   the channel name disappear. Keep the selected row in ink. */
+.channel-list row:selected label { color: @ink; }
+.channel-list row:selected .hint { color: #3d6db5; }
+.channel-list row:selected .value { color: #0b4fb3; }
+
+/* Tool dialogs: one white page, the same as the MDI windows. */
+.tool-dialog { background-color: @surface; }
+.tool-dialog box { background-color: transparent; }
+.adapter-list row { border-radius: 8px; }
+.adapter-list row:selected { background-color: @accent-soft; }
+.adapter-list row:selected label { color: #0b4fb3; }
+.adapter-list row:hover { background-color: #f5f5f7; }
 """
 
 
@@ -377,6 +412,7 @@ class MdiChild(Gtk.Box):
         self.overlay.add(inner)
         self.pack_start(self.overlay, True, True, 0)
         self._build_edges()
+        self._build_corners()
 
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("button-press-event", self._focus)
@@ -408,6 +444,45 @@ class MdiChild(Gtk.Box):
             strip.connect("button-release-event", self._edge_release)
             self.overlay.add_overlay(strip)
             strip.show()
+
+    def _build_corners(self):
+        """Round the body's bottom corners over views that paint their own canvas.
+
+        A treeview, a scrolled page or a cairo scene fills its rectangle, which
+        hid the CSS radius right at the two bottom corners. These 13-pixel masks
+        paint the desktop colour outside the arc and the page inside it.
+        """
+        for side in ("left", "right"):
+            mask = Gtk.DrawingArea()
+            mask.set_size_request(13, 13)
+            mask.set_halign(Gtk.Align.START if side == "left" else Gtk.Align.END)
+            mask.set_valign(Gtk.Align.END)
+            mask.set_margin_bottom(14)      # the resize-grip row below the body
+            if side == "left":
+                mask.set_margin_start(1)
+            else:
+                mask.set_margin_end(1)
+            mask.connect("draw", self._draw_corner, side)
+            self.overlay.add_overlay(mask)
+            mask.show()
+
+    @staticmethod
+    def _draw_corner(widget, context, side):
+        size = 13.0
+        radius = 12.0
+        context.set_source_rgb(0.925, 0.925, 0.941)      # mdi-area
+        context.rectangle(0, 0, size, size)
+        context.fill()
+        context.set_source_rgb(1, 1, 1)
+        if side == "left":
+            context.move_to(size, size - radius)
+            context.arc(size, size - radius, radius, math.pi / 2, math.pi)
+        else:
+            context.move_to(size - radius, size - radius)
+            context.arc(size - radius, size - radius, radius, 0, math.pi / 2)
+        context.close_path()
+        context.fill()
+        return False
 
     @staticmethod
     def _set_cursor(widget, name):
@@ -780,15 +855,79 @@ class Session:
 
 # ---------------------------------------------------------------- dialogs
 
+# 关于, 详细信息, 网络适配器和网络诊断 share one page size: the operator moves
+# between them while standing at the cabinet and they should not jump around.
+DIALOG_SIZE = (700, 520)
+
+
+class PageFrame(Gtk.Box):
+    """Header, page and footer, the same shape as the MDI windows.
+
+    Before this the four tool dialogs each had their own padding, background
+    and title treatment, and looked like four different programs next to the
+    debug and recorder screens.
+    """
+
+    def __init__(self, title, subtitle="", icon=None, pill=""):
+        Gtk.Box.__init__(self, orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        head.set_border_width(18)
+        if icon:
+            head.pack_start(Gtk.Image.new_from_pixbuf(make_icon(icon, 40)), False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        name = Gtk.Label(xalign=0)
+        name.set_markup("<span size='large' weight='bold'>{}</span>".format(
+            GLib.markup_escape_text(title)))
+        titles.pack_start(name, False, False, 0)
+        if subtitle:
+            note = Gtk.Label(label=subtitle, xalign=0)
+            note.get_style_context().add_class("hint")
+            note.set_line_wrap(True)
+            titles.pack_start(note, False, False, 0)
+        head.pack_start(titles, True, True, 0)
+        if pill:
+            label = Gtk.Label(label=pill)
+            label.get_style_context().add_class("pill")
+            label.set_valign(Gtk.Align.START)
+            head.pack_end(label, False, False, 0)
+        self.pack_start(head, False, False, 0)
+        self.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.body.set_border_width(18)
+        self.pack_start(self.body, True, True, 0)
+
+        self.footer = Gtk.Label(xalign=0)
+        self.footer.get_style_context().add_class("footer")
+        self.footer.set_line_wrap(True)
+        self.pack_start(self.footer, False, False, 0)
+
+    def add(self, widget, expand=False):
+        self.body.pack_start(widget, expand, expand, 0)
+
+    def note(self, text):
+        self.footer.set_text(text or "")
+
+
+def page_dialog(dialog):
+    """Put one PageFrame in a dialog and give it the shared size."""
+    dialog.set_default_size(*DIALOG_SIZE)
+    dialog.get_style_context().add_class("tool-dialog")
+    page = PageFrame(*dialog.page_spec)
+    dialog.get_content_area().pack_start(page, True, True, 0)
+    return page
+
+
 class AdapterDialog(Gtk.Dialog):
     def __init__(self, parent, current):
         Gtk.Dialog.__init__(self, title="网络适配器选择", parent=parent, modal=True)
-        self.set_default_size(440, 280)
+        self.page_spec = ("网络适配器",
+                          "选择搜索变频器时使用的网卡；一台机器有多个网段时按地址分别列出。",
+                          "gateway")
         self.add_buttons("确认（Enter）", Gtk.ResponseType.OK, "取消（Cancel）", Gtk.ResponseType.CANCEL)
         self.options = {"auto": (None, None)}
-        box = self.get_content_area()
-        box.set_border_width(8)
         self.list = Gtk.ListBox()
+        self.list.get_style_context().add_class("adapter-list")
         rows = [("auto", "自动搜索全部可广播网卡")]
         try:
             interfaces = list_discovery_interfaces()
@@ -818,9 +957,10 @@ class AdapterDialog(Gtk.Dialog):
         for key, text in rows:
             row = Gtk.ListBoxRow()
             label = Gtk.Label(label=text, xalign=0)
-            label.set_margin_start(8)
-            label.set_margin_top(5)
-            label.set_margin_bottom(5)
+            label.set_margin_start(10)
+            label.set_margin_end(10)
+            label.set_margin_top(7)
+            label.set_margin_bottom(7)
             row.add(label)
             row.key = key
             self.list.add(row)
@@ -829,7 +969,11 @@ class AdapterDialog(Gtk.Dialog):
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.add(self.list)
-        box.pack_start(scroller, True, True, 0)
+        scroller.get_style_context().add_class("card")
+        scroller.set_size_request(-1, 320)
+        page = page_dialog(self)
+        page.add(scroller, True)
+        page.note("确认后立即用所选网卡重新搜索一次。")
         self.show_all()
 
     def choice(self):
@@ -866,19 +1010,20 @@ class DiagnoseDialog(Gtk.Dialog):
         self.app = app
         self.devices = ()
         self.working = False
-        self.set_default_size(780, 600)
+        self.page_spec = ("网络诊断",
+                          "逐条列出每个发往地址与收到的报文；广播搜索没有结果时可填网关地址单播探测。",
+                          "gateway")
         self.add_button("关闭（Close）", Gtk.ResponseType.CLOSE)
-        box = self.get_content_area()
-        box.set_border_width(12)
-        box.set_spacing(8)
+        page = page_dialog(self)
 
+        controls = card("探测目标", "留空则广播，并扫描本机各网段")
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         top.pack_start(Gtk.Label(label="网关地址", xalign=0), False, False, 0)
         self.target = Gtk.Entry()
         self.target.set_placeholder_text("可留空；已知时填入，例如 10.1.51.154")
         self.target.set_width_chars(22)
         self.target.connect("activate", lambda *_: self.start())
-        top.pack_start(self.target, False, False, 0)
+        top.pack_start(self.target, True, True, 0)
         self.start_button = Gtk.Button(label="开始诊断")
         self.start_button.connect("clicked", lambda *_: self.start())
         top.pack_start(self.start_button, False, False, 0)
@@ -889,30 +1034,26 @@ class DiagnoseDialog(Gtk.Dialog):
         copy = Gtk.Button(label="复制报告")
         copy.connect("clicked", lambda *_: self.copy_report())
         top.pack_start(copy, False, False, 0)
-        box.pack_start(top, False, False, 0)
-
-        hint = Gtk.Label(label="广播搜索没有结果时，填入网关地址可以直接单播探测："
-                               "诊断会列出每个发往地址与收到的每个报文。", xalign=0)
-        hint.set_line_wrap(True)
-        hint.get_style_context().add_class("hint")
-        box.pack_start(hint, False, False, 0)
+        controls.pack_start(top, False, False, 0)
+        page.add(controls)
 
         self.view = Gtk.TextView()
         self.view.set_editable(False)
         self.view.set_cursor_visible(False)
         self.view.set_monospace(True)
         self.view.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.view.set_left_margin(10)
+        self.view.set_right_margin(10)
+        self.view.set_top_margin(8)
+        self.view.set_bottom_margin(8)
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroller.add(self.view)
-        box.pack_start(scroller, True, True, 0)
+        scroller.get_style_context().add_class("card")
+        page.add(scroller, True)
 
         note = firewall_note()
-        if note:
-            label = Gtk.Label(label=note, xalign=0)
-            label.set_line_wrap(True)
-            label.get_style_context().add_class("hint")
-            box.pack_start(label, False, False, 0)
+        page.note(note or "诊断只读：发送搜索报文并显示回包，不会向变频器写入任何设置。")
         self.show_all()
 
     def start(self):
@@ -986,6 +1127,10 @@ def info_rows(title, rows):
         text.set_line_wrap(True)
         text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         text.set_max_width_chars(30)
+        # Without a floor on the width a wrapping label reports a one-character
+        # minimum, and GTK asks the dialog for the height at that width — which
+        # stretched 关于 and 详细信息 to nearly the screen height.
+        text.set_size_request(180, -1)
         grid.attach(label, 0, index, 1, 1)
         grid.attach(text, 1, index, 1, 1)
     box.pack_start(grid, False, False, 0)
@@ -997,41 +1142,22 @@ class AboutDialog(Gtk.Dialog):
 
     def __init__(self, parent, version):
         Gtk.Dialog.__init__(self, title="关于", parent=parent, modal=True)
-        self.set_resizable(False)
+        self.page_spec = (APP_NAME, "龙源变频器调试程序 · 银河麒麟原生版", "gateway", version)
         self.add_button("关闭（Enter）", Gtk.ResponseType.CLOSE)
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        body.set_border_width(24)
-        self.get_content_area().pack_start(body, True, True, 0)
-
-        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        head.pack_start(Gtk.Image.new_from_pixbuf(make_icon("gateway", 52)), False, False, 0)
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        name = Gtk.Label(xalign=0)
-        name.set_markup("<span size='x-large' weight='bold'>{}</span>".format(APP_NAME))
-        titles.pack_start(name, False, False, 0)
-        note = Gtk.Label(label="龙源变频器调试程序 · 银河麒麟原生版", xalign=0)
-        note.get_style_context().add_class("hint")
-        titles.pack_start(note, False, False, 0)
-        head.pack_start(titles, True, True, 0)
-        pill = Gtk.Label(label=version)
-        pill.get_style_context().add_class("pill")
-        pill.set_valign(Gtk.Align.START)
-        head.pack_end(pill, False, False, 0)
-        body.pack_start(head, False, False, 0)
-
-        body.pack_start(info_rows("发布信息", (
+        page = page_dialog(self)
+        page.add(info_rows("发布信息", (
             ("授 权", "国电龙源电气有限公司"),
             ("作 者", "苏哲侃"),
             ("版 权", "国电龙源电气有限公司"),
             ("运行平台", "银河麒麟 V10 桌面（x86_64）"),
-        )), False, False, 0)
-
-        footer = Gtk.Label(xalign=0)
-        footer.set_markup("按原版 Observer 的报文格式与界面布局重写；参数与变量只读，"
-                          "写入、校时和网关复位仍由原版程序完成。")
-        footer.get_style_context().add_class("card-note")
-        footer.set_line_wrap(True)
-        body.pack_start(footer, False, False, 0)
+        )))
+        text = Gtk.Label(xalign=0)
+        text.set_markup("按原版 Observer 的报文格式与界面布局重写；参数与变量只读，"
+                        "写入、校时和网关复位仍由原版程序完成。")
+        text.get_style_context().add_class("card-note")
+        text.set_line_wrap(True)
+        page.add(text)
+        page.note("版本号与设备定义随安装包发布；现场问题请附网络诊断报告。")
         self.show_all()
 
 
@@ -1040,56 +1166,34 @@ class InfoDialog(Gtk.Dialog):
 
     def __init__(self, parent, session, device):
         Gtk.Dialog.__init__(self, title="详细信息", parent=parent, modal=True)
-        self.set_default_size(660, 330)
-        self.add_button("关闭", Gtk.ResponseType.CLOSE)
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        body.set_border_width(20)
-        self.get_content_area().pack_start(body, True, True, 0)
-
         side = "AFE 网侧" if session.side == "afe" else "INU 机侧"
-        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        head.pack_start(Gtk.Image.new_from_pixbuf(make_icon(session.side, 44)), False, False, 0)
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        name = Gtk.Label(xalign=0)
-        name.set_markup("<span size='large' weight='bold'>{}</span>".format(session.description))
-        titles.pack_start(name, False, False, 0)
-        subtitle = Gtk.Label(label="{} · 网关 {} · 序列号 {}".format(
-            side, session.gateway, device.serial or "—"), xalign=0)
-        subtitle.get_style_context().add_class("hint")
-        titles.pack_start(subtitle, False, False, 0)
-        head.pack_start(titles, True, True, 0)
-        pill = Gtk.Label(label=session.profile.label)
-        pill.get_style_context().add_class("pill")
-        pill.set_valign(Gtk.Align.START)
-        head.pack_end(pill, False, False, 0)
-        body.pack_start(head, False, False, 0)
+        self.page_spec = (session.description,
+                          "{} · 网关 {} · 序列号 {}".format(side, session.gateway,
+                                                          device.serial or "—"),
+                          session.side, session.profile.release)
+        self.add_button("关闭", Gtk.ResponseType.CLOSE)
+        page = page_dialog(self)
 
+        # One row per fact. 设备名称 and 设备说明 carried the same string, the
+        # serial was already in the header, and the parameter counts belong to
+        # the list windows — none of it is repeated here.
         columns = Gtk.Grid(column_spacing=14, row_spacing=14)
         columns.set_column_homogeneous(True)
         columns.set_valign(Gtk.Align.START)
         columns.attach(info_rows("设备", (
-            ("设备名称", session.description),
-            ("设备说明", session.description),
+            ("机位号", device.serial or "—"),
             ("网关地址", session.gateway),
             ("网关版本", device.firmware or "—"),
-            ("序列号", device.serial or "—"),
             ("数据宽度", "{} 位".format(session.family)),
         )), 0, 0, 1, 1)
         columns.attach(info_rows("设备定义", (
             ("机 型", session.profile.label),
             ("版本", session.profile.release),
             ("定义文件", session.path.name),
-            ("参数个数", str(len(session.definition.parameters))),
-            ("变量个数", str(len(session.definition.variables))),
             ("所在目录", "{}/devices".format(session.path.parent.parent.name)),
         )), 1, 0, 1, 1)
-        body.pack_start(columns, False, False, 0)
-
-        footer = Gtk.Label(label="机型由「其它 → 2 MW 机型对应…」切换，切换后本页与故障手册同步更新。",
-                           xalign=0)
-        footer.get_style_context().add_class("card-note")
-        footer.set_line_wrap(True)
-        body.pack_start(footer, False, False, 0)
+        page.add(columns)
+        page.note("机型由「其它 → 2 MW 机型对应…」切换，切换后本页与故障手册同步更新。")
         self.show_all()
 
 
@@ -1220,14 +1324,20 @@ class ListWindow(MdiChild):
         MdiChild.__init__(self, app.desktop, title, 980, 520)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        # Same strip as the debug and scope toolbars: one padding, one entry
+        # radius, a count at the right that tells the operator what the filter
+        # left of the definition.
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("toolbar")
         self.search = Gtk.SearchEntry()
-        self.search.set_placeholder_text("搜索:")
-        self.search.set_margin_top(2)
-        self.search.set_margin_bottom(2)
-        self.search.set_margin_start(4)
-        self.search.set_margin_end(4)
+        self.search.set_placeholder_text("搜索名称、说明、单位或地址")
+        self.search.set_hexpand(True)
         self.search.connect("search-changed", lambda _e: self.apply_filter())
-        content.pack_start(self.search, False, False, 0)
+        bar.pack_start(self.search, True, True, 0)
+        self.count = Gtk.Label(label="", xalign=1)
+        self.count.get_style_context().add_class("hint")
+        bar.pack_end(self.count, False, False, 2)
+        content.pack_start(bar, False, False, 0)
         self.grid = ItemGrid()
         self.grid.family = session.family
         self.grid.hex_handler = self.apply_values
@@ -1250,6 +1360,8 @@ class ListWindow(MdiChild):
             visible.append(item)
         self.grid.fill(visible)
         self.apply_values()
+        if hasattr(self, "count"):
+            self.count.set_text("{} / {} 项".format(len(visible), len(self.all_items)))
 
     def apply_values(self):
         for row in self.grid.store:
@@ -1472,12 +1584,21 @@ class CommandConfirmDialog(Gtk.Dialog):
 class DebugWindow(MdiChild):
     """Live debug screen: a drawn panel plus the original bitmap layout."""
 
-    def __init__(self, app, gateway, description, layout_path):
+    def __init__(self, app, gateway, description, layout_path, test_layout_path=None):
         self.app = app
         self.gateway = gateway
         self.description = description
         self.layout_path = Path(layout_path)
         self.layout = load_debug(self.layout_path)
+        # Observer15/20 ship a second DBG: 电气测试界面. It has the same item
+        # syntax over a different photo, so it gets the same two views.
+        self.test_layout_path = Path(test_layout_path) if test_layout_path else None
+        self.test_layout = None
+        if self.test_layout_path is not None:
+            try:
+                self.test_layout = load_debug(self.test_layout_path)
+            except (OSError, ValueError):
+                self.test_layout = None
         self.image = None
         self.refresh_timer = None
         self.registrations = {}
@@ -1493,6 +1614,10 @@ class DebugWindow(MdiChild):
         self.diagram = DiagramView(self)
         self.schematic = SchematicView(self)
         self.panel = self.build_panel()
+        self.test_panel = (self.build_panel(self.test_layout, actions=False)
+                           if self.test_layout is not None else None)
+        self.test_schematic = (SchematicView(self, self.test_layout)
+                               if self.test_layout is not None else None)
         self.diagram_page = SplitColumns(328)
         self.diagram_page.pack_start(self.diagram, True, True, 0)
         self.diagram_page.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL),
@@ -1501,6 +1626,9 @@ class DebugWindow(MdiChild):
         stack = Gtk.Stack()
         stack.add_named(self.diagram_page, "diagram")
         stack.add_named(self.schematic, "schematic")
+        if self.test_panel is not None:
+            stack.add_named(self.test_panel, "test")
+            stack.add_named(self.test_schematic, "test_schematic")
         stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack = stack
 
@@ -1510,7 +1638,12 @@ class DebugWindow(MdiChild):
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         header.get_style_context().add_class("toolbar")
         self.view_buttons = []
-        for label, name in (("电路图", "diagram"), ("原版图片", "schematic")):
+        # Four short captions, two characters after the separator: 调试电路 /
+        # 调试原图 / 电气测试 / 测试原图.
+        views = [("调试电路", "diagram"), ("调试原图", "schematic")]
+        if self.test_panel is not None:
+            views += [("电气测试", "test"), ("测试原图", "test_schematic")]
+        for label, name in views:
             button = Gtk.ToggleButton(label=label)
             button.set_relief(Gtk.ReliefStyle.NONE)
             button.connect("toggled", self._switch_view, name)
@@ -1540,13 +1673,18 @@ class DebugWindow(MdiChild):
             self.schematic.queue_draw()
         elif name == "diagram":
             self.diagram.area.queue_draw()
+        elif name == "test" and self.test_panel is not None:
+            self.test_panel.show_all()
+        elif name == "test_schematic" and self.test_schematic is not None:
+            self.test_schematic.queue_draw()
 
-    def build_panel(self):
+    def build_panel(self, layout=None, actions=True):
+        source_layout = layout if layout is not None else self.layout
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         outer.set_border_width(12)
         columns = {}
         order = []
-        for item in self.layout.items:
+        for item in source_layout.items:
             device = item["device"].lower()
             if device not in columns:
                 columns[device] = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -1561,7 +1699,7 @@ class DebugWindow(MdiChild):
             grid = Gtk.Grid(column_spacing=10, row_spacing=6)
             grid.set_hexpand(True)
             row = 0
-            for item in self.layout.items:
+            for item in source_layout.items:
                 if item["device"].lower() != device:
                     continue
                 kind = item["class"]
@@ -1594,7 +1732,9 @@ class DebugWindow(MdiChild):
                     row += 1
             box.pack_start(grid, False, False, 0)
             columns[device].pack_start(box, False, False, 0)
-            actions = [item for item in self.layout.items
+            if not actions:
+                continue
+            actions = [item for item in source_layout.items
                        if item["device"].lower() == device and item["class"] in ("button", "inputbutton")]
             if actions:
                 buttons = card("手动操作", "下发前会显示完整报文并确认")
@@ -1632,12 +1772,6 @@ class DebugWindow(MdiChild):
         try:
             scroller.set_propagate_natural_width(False)
             scroller.set_propagate_natural_height(True)
-        except AttributeError:
-            pass
-        # A floating scrollbar would sit on top of the cards' right gutter and
-        # make the column look flush with the window edge.
-        try:
-            scroller.set_overlay_scrolling(False)
         except AttributeError:
             pass
         return scroller
@@ -2021,10 +2155,17 @@ class DebugWindow(MdiChild):
                     break
         return session
 
+    def layouts(self):
+        """The 调试 DBG and, when shipped, the 电气测试 DBG."""
+        return [layout for layout in (self.layout, self.test_layout) if layout is not None]
+
     def sync_sessions(self):
         if self.removed:
             return False
-        for description in sorted({item["device"].lower() for item in self.layout.items}):
+        descriptions = set()
+        for layout in self.layouts():
+            descriptions.update(item["device"].lower() for item in layout.items)
+        for description in sorted(descriptions):
             session = self.session_for(description)
             if session is None or description in self.registrations:
                 continue
@@ -2048,6 +2189,7 @@ class DebugWindow(MdiChild):
         self.sync_sessions()
         self.refresh()
         if hasattr(self, "diagram"):
+            self.diagram.invalidate()
             self.diagram.area.queue_draw()
         if hasattr(self, "schematic"):
             self.schematic.queue_draw()
@@ -2058,12 +2200,15 @@ class DebugWindow(MdiChild):
         if session is None:
             return ()
         result = []
-        for item in self.layout.items:
-            if item["class"] not in ("edit", "lamp") or item["device"].lower() != description:
-                continue
-            found = self._find_item(session, item["name"])
-            if found is not None:
-                result.append(found["address"])
+        seen = set()
+        for layout in self.layouts():
+            for item in layout.items:
+                if item["class"] not in ("edit", "lamp") or item["device"].lower() != description:
+                    continue
+                found = self._find_item(session, item["name"])
+                if found is not None and found["address"] not in seen:
+                    seen.add(found["address"])
+                    result.append(found["address"])
         return result
 
     def _values(self, _payload, error):
@@ -2106,9 +2251,12 @@ class DebugWindow(MdiChild):
             led.set_active(on)
         self.clock.set_text(time.strftime("%H:%M:%S"))
         self.update_side_values()
+        self.diagram.invalidate()
         visible = self.stack.get_visible_child_name()
         if visible == "schematic":
             self.schematic.queue_draw()
+        elif visible == "test_schematic" and self.test_schematic is not None:
+            self.test_schematic.queue_draw()
         elif visible == "diagram":
             self.diagram.area.queue_draw()
         return True
@@ -2160,6 +2308,8 @@ class DiagramView(Gtk.ScrolledWindow):
         self.area.set_hexpand(True)
         self.area.set_vexpand(True)
         self.area.connect("draw", self.draw)
+        # The last scene, drawn offscreen: see draw() for why.
+        self._picture = None
         self.add(self.area)
 
     # -- live values -----------------------------------------------------
@@ -2682,19 +2832,54 @@ class DiagramView(Gtk.ScrolledWindow):
             context.fill()
 
     # -- scene -----------------------------------------------------------
+    def invalidate(self):
+        """Drop the cached scene: the values behind it changed."""
+        self._picture = None
+
+    def render(self, width, height):
+        """Draw the whole scene once, at the widget's device resolution."""
+        import cairo
+        factor = max(1, self.area.get_scale_factor())
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32,
+                                     int(width * factor), int(height * factor))
+        context = cairo.Context(surface)
+        context.scale(factor, factor)
+        context.set_source_rgb(1, 1, 1)
+        context.paint()
+        scale = min(width / float(DIAGRAM_WIDTH), height / float(DIAGRAM_HEIGHT))
+        context.translate((width - DIAGRAM_WIDTH * scale) / 2.0,
+                          (height - DIAGRAM_HEIGHT * scale) / 2.0)
+        context.scale(scale, scale)
+        self.scene(context)
+        surface.flush()
+        return surface, width, height, factor
+
     def draw(self, widget, context):
+        import cairo
         width = widget.get_allocated_width()
         height = widget.get_allocated_height()
         context.set_source_rgb(1, 1, 1)
         context.paint()
         if width < 20 or height < 20:
             return False
-        scale = min(width / float(DIAGRAM_WIDTH), height / float(DIAGRAM_HEIGHT))
+        # A vertical resize changes the scene's scale on every frame, and
+        # re-rasterising every box and glyph at a new size each time costs
+        # 16 ms a frame instead of 2 ms. Keep the last picture and stretch it
+        # while the size moves only a few percent; the 0.7 s refresh throws it
+        # away, so the settled window is always drawn at its exact size.
+        surface, cached_width, cached_height, factor = self._picture or (None, 0, 0, 1)
+        if (surface is None
+                or abs(width - cached_width) > max(6, cached_width * 0.05)
+                or abs(height - cached_height) > max(6, cached_height * 0.05)):
+            surface, cached_width, cached_height, factor = self.render(width, height)
+            self._picture = (surface, cached_width, cached_height, factor)
         context.save()
-        context.translate((width - DIAGRAM_WIDTH * scale) / 2.0,
-                          (height - DIAGRAM_HEIGHT * scale) / 2.0)
-        context.scale(scale, scale)
-        self.scene(context)
+        context.scale(width / float(cached_width), height / float(cached_height))
+        pattern = cairo.SurfacePattern(surface)
+        pattern.set_filter(cairo.FILTER_BILINEAR)
+        pattern.set_matrix(cairo.Matrix(xx=1.0 / factor, yy=1.0 / factor))
+        context.set_source(pattern)
+        context.paint()
         context.restore()
         return False
 
@@ -2823,9 +3008,21 @@ class DiagramView(Gtk.ScrolledWindow):
 
 class SchematicView(Gtk.ScrolledWindow):
     """The original bitmap template, with text fitted to each box."""
-    def __init__(self, window):
+    def __init__(self, window, layout=None, image=None):
         Gtk.ScrolledWindow.__init__(self)
         self.window = window
+        self.layout = layout if layout is not None else window.layout
+        if image is not None:
+            self.image = image
+        elif layout is None:
+            self.image = window.image
+        else:
+            self.image = None
+            if self.layout.image and self.layout.image.is_file():
+                try:
+                    self.image = GdkPixbuf.Pixbuf.new_from_file(str(self.layout.image))
+                except GLib.Error:
+                    self.image = None
         # The scene scales to whatever the panel leaves, so never scroll it.
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
         # The bitmap is a template, not the window's size: without this the
@@ -2835,7 +3032,7 @@ class SchematicView(Gtk.ScrolledWindow):
         self.set_propagate_natural_height(False)
         self.set_size_request(240, 200)
         self.canvas = Gtk.DrawingArea()
-        image = window.image
+        image = self.image
         width = image.get_width() if image else 900
         height = image.get_height() if image else 520
         self.canvas.set_size_request(min(width, 320), min(height, 220))
@@ -2854,11 +3051,11 @@ class SchematicView(Gtk.ScrolledWindow):
         self.add(self.stage)
 
     def draw(self, widget, context):
-        if self.window.image is None:
+        if self.image is None:
             context.set_source_rgb(0.94, 0.94, 0.94)
             context.rectangle(0, 0, widget.get_allocated_width(), widget.get_allocated_height())
             context.fill()
-        for item in self.window.layout.items:
+        for item in self.layout.items:
             self.draw_item(context, item)
         return False
 
@@ -2953,9 +3150,12 @@ class SplitColumns(Gtk.Box):
     left side, however the window is resized.
     """
 
-    def __init__(self, panel_width=272):
+    def __init__(self, panel_width=272, fraction=None):
         Gtk.Box.__init__(self, orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.panel_width = panel_width
+        # fraction splits the width evenly (0.5 for the custom list); otherwise
+        # the right column keeps a fixed pixel width.
+        self.fraction = fraction
 
     @staticmethod
     def _rect(x, y, width, height):
@@ -2972,7 +3172,10 @@ class SplitColumns(Gtk.Box):
         if len(children) != 3 or allocation.width < 320:
             return
         left, separator, panel = children
-        panel_width = min(self.panel_width, allocation.width - 120)
+        if self.fraction:
+            panel_width = max(120, int((allocation.width - 1) * self.fraction))
+        else:
+            panel_width = min(self.panel_width, allocation.width - 120)
         left_width = allocation.width - panel_width - 1
         x, y = allocation.x, allocation.y
         left.size_allocate(self._rect(x, y, left_width, allocation.height))
@@ -3057,7 +3260,6 @@ class WaveViewer(MdiChild):
         try:
             scroller.set_propagate_natural_width(False)
             scroller.set_propagate_natural_height(True)
-            scroller.set_overlay_scrolling(False)
         except AttributeError:
             pass
         body.pack_start(scroller, False, False, 0)
@@ -3130,9 +3332,12 @@ class WaveViewer(MdiChild):
             check.connect("toggled", lambda widget, ch=channel: self._toggle(ch, widget))
             line.pack_start(check, False, False, 0)
             line.pack_start(make_swatch(channel.color), False, False, 0)
+            # The original program labels a channel with its short English tag
+            # and keeps the Chinese description in the tooltip: eight tags fit
+            # the column, eight sentences never would.
             name = Gtk.Label(label=channel.name, xalign=0)
             name.set_ellipsize(Pango.EllipsizeMode.END)
-            name.set_tooltip_text(channel.name)
+            name.set_tooltip_text(getattr(channel, "hint", "") or channel.name)
             line.pack_start(name, True, True, 0)
             if not self.show_values:
                 gain = Gtk.Label(label=self.gain_text(channel), xalign=1)
@@ -3450,15 +3655,22 @@ class ScopeWindow(WaveViewer):
         self.app = app
         self.gateway = gateway
         self.description = description
-        self.length = 1200
+        # 4096 is the largest record the SCP reader accepts.
+        self.length = 4096
+        self.interval = 500
+        self.duration = 0
+        self.recording = False
+        self.ticker = None
+        self.started = 0.0
+        self.latest = {}
         self.channels = []
-        self.recording = True
         self.registrations = {}
         self.show_values = True
-        wave = WaveData("示波器 : {}/{}".format(gateway, description), [])
+        wave = WaveData("示波器 : {}/{}".format(gateway, description), [],
+                        divider=self.interval * 1000)
         WaveViewer.__init__(self, app, "示波器 : {}/{}".format(gateway, description), wave,
                             width=960, height=600,
-                            footer="点“添加通道…”选择要录波的变量。")
+                            footer="点“添加通道…”选择要录波的变量，再点“开始录波”。")
 
     # -- toolbar ---------------------------------------------------------
     def build_view_toolbar(self):
@@ -3476,34 +3688,164 @@ class ScopeWindow(WaveViewer):
         clear = Gtk.Button(label="清空")
         clear.connect("clicked", lambda _b: self.clear_wave())
         bar.pack_start(clear, False, False, 0)
+
+        # Sampling step and length, the two knobs the original recorder offers
+        # before a capture starts. The step sets the fixed grid every channel is
+        # written on, so a capture stays continuous even when a reply is slow.
+        step = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        label = Gtk.Label(label="采样")
+        label.get_style_context().add_class("hint")
+        step.pack_start(label, False, False, 0)
+        self.interval_combo = Gtk.ComboBoxText()
+        for ms in (100, 200, 500, 1000, 2000):
+            self.interval_combo.append(str(ms), "{} ms".format(ms))
+        self.interval_combo.set_active_id(str(self.interval))
+        self.interval_combo.set_tooltip_text("每个采样点的间隔；受链路周期限制，实际不会快于设备回包")
+        self.interval_combo.connect("changed", self._interval_changed)
+        step.pack_start(self.interval_combo, False, False, 0)
+
+        span = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        label = Gtk.Label(label="时长")
+        label.get_style_context().add_class("hint")
+        span.pack_start(label, False, False, 0)
+        self.duration_combo = Gtk.ComboBoxText()
+        for seconds, text in ((0, "连续"), (10, "10 秒"), (30, "30 秒"),
+                              (60, "1 分钟"), (300, "5 分钟")):
+            self.duration_combo.append(str(seconds), text)
+        self.duration_combo.set_active_id("0")
+        self.duration_combo.set_tooltip_text("到点自动停止并保存；选“连续”则手动停止")
+        self.duration_combo.connect("changed", self._duration_changed)
+        span.pack_start(self.duration_combo, False, False, 0)
+        # pack_end puts the first widget at the far right: 时长, then 采样.
+        bar.pack_end(span, False, False, 8)
+        bar.pack_end(step, False, False, 0)
+
         self.mode_label = Gtk.Label(label="", xalign=1)
         self.mode_label.get_style_context().add_class("hint")
         bar.pack_end(self.mode_label, False, False, 4)
         self.refresh_recording_ui()
         return bar
 
+    def _interval_changed(self, combo):
+        if self.recording:
+            # Changing the grid under a running capture would splice two
+            # different time bases together.
+            combo.set_active_id(str(self.interval))
+            return
+        try:
+            self.interval = int(combo.get_active_id() or "500")
+        except ValueError:
+            self.interval = 500
+        self.wave.divider = self.interval * 1000
+        self.refresh_recording_ui()
+
+    def _duration_changed(self, combo):
+        try:
+            self.duration = int(combo.get_active_id() or "0")
+        except ValueError:
+            self.duration = 0
+        self.refresh_recording_ui()
+
     def refresh_recording_ui(self):
         if not hasattr(self, "record_button"):
             return
         if self.recording:
-            self.record_button.set_label("暂停录波")
+            self.record_button.set_label("停止并保存")
             self.state_pill.set_text("● 录波中")
             self.state_pill.get_style_context().add_class("recording")
         else:
-            self.record_button.set_label("继续录波")
-            self.state_pill.set_text("已暂停")
+            self.record_button.set_label("开始录波")
+            self.state_pill.set_text("待机")
             self.state_pill.get_style_context().remove_class("recording")
         if hasattr(self, "mode_label"):
-            self.mode_label.set_text("{} 个通道 · 采样 {} ms · 保留 {} 点".format(
-                len(self.wave.channels), self.cycle_ms(), self.length))
+            self.mode_label.set_text("{} 通道 · {} ms".format(
+                len(self.wave.channels), self.interval))
 
     def cycle_ms(self):
         sessions = self.picker_sessions()
         return max([session.cycle for session in sessions] or [500])
 
     def toggle_recording(self, *_args):
-        self.recording = not self.recording
+        if self.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        if not self.wave.channels:
+            self.app.show_message("先点“添加通道…”选择要录波的变量。")
+            return
+        self.clear_wave()
+        self.latest.clear()
+        self.recording = True
+        self.started = time.monotonic()
+        self.arm_ticker()
         self.refresh_recording_ui()
+        self.footer.set_text("正在录波 · 每 {} ms 一个采样点{}".format(
+            self.interval, " · 到 {} 秒自动保存".format(self.duration) if self.duration else ""))
+
+    def stop_recording(self, reason="", save=True):
+        self.recording = False
+        if self.ticker is not None:
+            GLib.source_remove(self.ticker)
+            self.ticker = None
+        self.refresh_recording_ui()
+        if save:
+            self.save_recording(reason)
+
+    def arm_ticker(self):
+        if self.ticker is not None:
+            GLib.source_remove(self.ticker)
+        self.ticker = GLib.timeout_add(max(self.interval, 50), self.tick)
+
+    def tick(self):
+        if not self.recording:
+            self.ticker = None
+            return False
+        self.append_sample()
+        if self.duration and time.monotonic() - self.started >= self.duration:
+            self.ticker = None
+            self.stop_recording("时长到 · ")
+            return False
+        return True
+
+    def append_sample(self):
+        """One row per channel, whatever arrived since the last tick.
+
+        Appending inside the network callback made each channel's array depend
+        on when its value happened to arrive; two channels then drifted apart
+        and the traces no longer lined up. A fixed grid keeps them together.
+        """
+        for channel in self.wave.channels:
+            value = self.latest.get(getattr(channel, "address", None))
+            if value is None:
+                value = channel.samples[-1] if channel.samples else (
+                    False if channel.digital else 0.0)
+            channel.samples.append(value)
+            if len(channel.samples) > self.length:
+                del channel.samples[:len(channel.samples) - self.length]
+        self.plot.queue_draw()
+        self.update_ruler()
+
+    def save_recording(self, reason=""):
+        if not any(channel.samples for channel in self.wave.channels):
+            return None
+        folder = recording_dir()
+        name = "{} {}.scp".format(self.description, time.strftime("%Y-%m-%d %H#%M#%S"))
+        path = folder / name
+        analog = [(channel.name, channel.samples) for channel in self.wave.channels
+                  if not channel.digital]
+        digital = [(channel.name, channel.samples) for channel in self.wave.channels
+                   if channel.digital]
+        try:
+            write_scope(path, self.description, analog, digital)
+        except (OSError, ValueError) as exc:
+            self.app.show_message("录波保存失败 · {}".format(exc))
+            return None
+        points = max((len(channel.samples) for channel in self.wave.channels), default=0)
+        self.app.show_message("{}录波已保存 · {} 点 · {}".format(reason, points, path))
+        self.footer.set_text("已保存 {} 点 · {}".format(points, path))
+        return path
 
     def clear_wave(self, *_args):
         for channel in self.wave.channels:
@@ -3545,7 +3887,9 @@ class ScopeWindow(WaveViewer):
             self.app.show_message("示波器最多显示 8 个通道。")
             return
         self.channels.append((session, item))
-        label = item.get("hint") or item["name"]
+        # The tag from the .dev (mpr_GridPower) is what the original lists; the
+        # Chinese sentence belongs in the tooltip where its length costs nothing.
+        label = item["name"] or item.get("hint") or ""
         # A signal is digital because the .dev says it is a bit, never because
         # its first samples happen to be 0/1 (转矩给定, 转速 and currents were
         # landing in the digital lanes that way).
@@ -3553,6 +3897,8 @@ class ScopeWindow(WaveViewer):
                               CHANNEL_COLORS[len(self.wave.channels) % len(CHANNEL_COLORS)],
                               item.get("unit", ""), digital=(item.get("type") == "bit"))
         channel.address = item["address"]
+        channel.hint = "{}  ·  {}".format(item.get("hint") or label,
+                                          "0x{:04X}".format(item["address"]))
         self.wave.channels.append(channel)
         self.plot.set_data(self.wave)
         self.rebuild_panel()
@@ -3616,7 +3962,9 @@ class ScopeWindow(WaveViewer):
         return [item["address"] for owner, item in self.channels if owner is session]
 
     def _values_for(self, session, payload, _error):
-        if not payload or self.removed or not self.recording:
+        # Keep the newest value of each address; the recorder's own clock turns
+        # these into one aligned row per tick.
+        if not payload or self.removed:
             return
         for owner, item in self.channels:
             if owner is not session:
@@ -3627,23 +3975,15 @@ class ScopeWindow(WaveViewer):
             value = decode_value(raw, item, session.family)
             if value is None:
                 continue
-            channel = None
-            for candidate in self.wave.channels:
-                if getattr(candidate, "address", None) == item["address"]:
-                    channel = candidate
-                    break
-            if channel is None:
-                continue
-            channel.samples.append(value)
-            if len(channel.samples) > self.length:
-                del channel.samples[:len(channel.samples) - self.length]
+            self.latest[item["address"]] = value
             label = self.value_labels.get(item["address"])
             if label is not None:
                 label.set_text(fmt_value(value))
-        self.plot.queue_draw()
-        self.update_ruler()
 
     def close(self):
+        if getattr(self, "ticker", None) is not None:
+            GLib.source_remove(self.ticker)
+            self.ticker = None
         for session, key in getattr(self, "registrations", {}).values():
             session.unlisten(key)
         self.registrations.clear()
@@ -3795,15 +4135,17 @@ class FaultBrowserWindow(MdiChild):
         refresh = Gtk.Button(label="刷新")
         refresh.connect("clicked", lambda _b: self.load())
         toolbar.pack_end(refresh, False, False, 2)
-        settings = Gtk.Button(label="FTP 设置")
+        settings = Gtk.Button(label="通讯与存储")
         settings.connect("clicked", lambda _b: self.configure())
         toolbar.pack_end(settings, False, False, 2)
         local = Gtk.Button(label="打开本地记录")
         local.connect("clicked", lambda _b: self.app.open_fault())
         toolbar.pack_end(local, False, False, 2)
 
-        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        paned.set_position(520)
+        # A hand-allocated split, like the recorder windows: the theme's Paned
+        # handle painted a 12-pixel grey column between the list and the
+        # details, and its width cannot be trusted to the theme.
+        paned = SplitColumns(430)
         self.model = Gtk.ListStore(str, str, str, object)
         self.view = Gtk.TreeView(model=self.model)
         self.view.get_style_context().add_class("fault-list")
@@ -3819,13 +4161,8 @@ class FaultBrowserWindow(MdiChild):
         self.view.get_selection().connect("changed", lambda _s: self.show_detail())
         scroller = Gtk.ScrolledWindow()
         scroller.add(self.view)
-        # The scrollbar takes its own column inside the left pane instead of
-        # floating over the table's right edge.
-        try:
-            scroller.set_overlay_scrolling(False)
-        except AttributeError:
-            pass
-        paned.pack1(scroller, True, False)
+        paned.pack_start(scroller, True, True, 0)
+        paned.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
 
         detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         detail.set_border_width(12)
@@ -3850,7 +4187,7 @@ class FaultBrowserWindow(MdiChild):
         self.open_button.set_sensitive(False)
         self.open_button.connect("clicked", lambda _b: self.open_selected())
         detail.pack_end(self.open_button, False, False, 0)
-        paned.pack2(detail, True, True)
+        paned.pack_start(detail, False, False, 0)
         self.paned = paned
 
         self.status = Gtk.Label(label="准备读取 {}".format(gateway), xalign=0)
@@ -4020,16 +4357,19 @@ class FaultBrowserWindow(MdiChild):
 
 
 class FtpSettingsDialog(Gtk.Dialog):
-    """User name, password and port of the card's FTP server."""
+    """Communications and storage: the card's FTP login, and where captures go."""
 
     def __init__(self, parent, host):
-        Gtk.Dialog.__init__(self, title="FTP 设置 · {}".format(host), parent=parent)
+        Gtk.Dialog.__init__(self, title="通讯与存储 · {}".format(host or "本机"), parent=parent)
         self.host = host
         self.add_buttons("取消", Gtk.ResponseType.CANCEL, "保存", Gtk.ResponseType.OK)
-        self.set_default_size(400, 200)
-        current = ftp_settings(host)
+        self.set_default_size(540, 360)
+        current = ftp_settings(host) if host else {}
         box = self.get_content_area()
-        box.set_border_width(12)
+        box.set_border_width(16)
+        box.set_spacing(14)
+
+        ftp_card = card("故障记录 FTP", host or "先选一台变频器")
         grid = Gtk.Grid(column_spacing=10, row_spacing=8)
         self.user = Gtk.Entry()
         self.user.set_text(str(current.get("user", "anonymous")))
@@ -4043,21 +4383,52 @@ class FtpSettingsDialog(Gtk.Dialog):
                                                ("端口", self.port))):
             grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
             grid.attach(widget, 1, row, 1, 1)
-        hint = Gtk.Label(label="存储卡通常允许匿名只读访问；设置保存在本机，仅当前用户可读。",
+        ftp_card.pack_start(grid, False, False, 0)
+        feet = Gtk.Label(label="存储卡通常允许匿名只读访问；密码只保存在本机，仅当前用户可读。",
                          xalign=0)
-        hint.set_line_wrap(True)
-        hint.get_style_context().add_class("hint")
-        box.pack_start(grid, False, False, 0)
-        box.pack_start(hint, False, False, 8)
+        feet.set_line_wrap(True)
+        feet.get_style_context().add_class("card-note")
+        ftp_card.pack_start(feet, False, False, 6)
+        box.pack_start(ftp_card, False, False, 0)
+
+        save_card = card("本机录波", "结束录波后自动写入")
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.folder = Gtk.Entry()
+        self.folder.set_text(str(recording_dir()))
+        self.folder.set_hexpand(True)
+        pick = Gtk.Button(label="选择…")
+        pick.connect("clicked", lambda _b: self.pick_folder())
+        line.pack_start(self.folder, True, True, 0)
+        line.pack_start(pick, False, False, 0)
+        save_card.pack_start(line, False, False, 0)
+        note = Gtk.Label(label="录波文件按「机型 日期 时间.scp」命名，可由本程序的“打开”直接查看。",
+                         xalign=0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("card-note")
+        save_card.pack_start(note, False, False, 6)
+        box.pack_start(save_card, False, False, 0)
         self.show_all()
+
+    def pick_folder(self):
+        dialog = Gtk.FileChooserDialog(title="选择录波保存目录", parent=self,
+                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "选择", Gtk.ResponseType.OK)
+        dialog.set_filename(self.folder.get_text())
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.folder.set_text(dialog.get_filename())
+        dialog.destroy()
 
     def save(self):
         try:
             port = int(self.port.get_text() or 21)
         except ValueError:
             port = 21
-        remember_ftp(self.host, self.user.get_text().strip() or "anonymous",
-                     self.password.get_text(), port)
+        if self.host:
+            remember_ftp(self.host, self.user.get_text().strip() or "anonymous",
+                         self.password.get_text(), port)
+        folder = self.folder.get_text().strip()
+        if folder:
+            remember_recording_dir(folder)
 
 
 # ---------------------------------------------------------------- main window
@@ -4091,6 +4462,10 @@ class ObserverWindow(Gtk.ApplicationWindow):
         self._rebuilding = False
         self.debug_key = None
         self.auto_debug = None
+        # Which gateways the operator folded away, and whose debug screen is
+        # open: a search that finds a converter must not undo either.
+        self.collapsed_gateways = set()
+        self.focus_key = None
         self.icons = {"gateway": make_icon("gateway"), "afe": make_icon("afe"), "inu": make_icon("inu")}
         self.actions = {}
         self.selftest_dir = None
@@ -4169,7 +4544,7 @@ class ObserverWindow(Gtk.ApplicationWindow):
                 ("网络适配器（Adapter）", lambda *_: self.choose_adapter(), None),
                 ("网络诊断（Diagnose）…", lambda *_: self.diagnose_network(), None),
                 ("2 MW 机型对应…", lambda *_: self.choose_models(), None),
-                ("FTP 设置…", lambda *_: self.configure_ftp(), None))),
+                ("通讯与存储…", lambda *_: self.configure_ftp(), None))),
         )
         for label, entries in spec:
             root_item = Gtk.MenuItem(label=label)
@@ -4209,19 +4584,28 @@ class ObserverWindow(Gtk.ApplicationWindow):
         self.tree_view.get_style_context().add_class("sidebar")
         self.tree_view.set_tooltip_column(3)
         column = Gtk.TreeViewColumn()
+        column.set_expand(True)
         pixbuf = Gtk.CellRendererPixbuf()
         pixbuf.set_property("xpad", 2)
         text = Gtk.CellRendererText()
         text.set_property("xpad", 4)
-        text.set_property("ypad", 10)
+        # 1.5.0 sized its rows generously; on site the tree is an index, not a
+        # reading surface, so it stays tight.
+        text.set_property("ypad", 6)
+        text.set_property("ellipsize", Pango.EllipsizeMode.END)
         column.set_spacing(8)
         column.pack_start(pixbuf, False)
         column.add_attribute(pixbuf, "pixbuf", 0)
         column.pack_start(text, True)
-        column.add_attribute(text, "text", 1)
+        # Markup, so the address can sit in the row in a lighter colour. A
+        # second cell or column for it either stole the name's width or had
+        # its last digit cut by the pane edge.
+        column.add_attribute(text, "markup", 1)
         self.tree_view.append_column(column)
         self.tree_view.connect("row-activated", self._tree_activated)
         self.tree_view.connect("button-press-event", self._tree_menu)
+        self.tree_view.connect("row-expanded", self._row_expanded)
+        self.tree_view.connect("row-collapsed", self._row_collapsed)
         self.tree_view.get_selection().connect("changed", self._tree_selection_changed)
         scroller.add(self.tree_view)
         return scroller
@@ -4289,8 +4673,18 @@ class ObserverWindow(Gtk.ApplicationWindow):
         """Selecting a converter opens its debug screen, as the original does."""
         if getattr(self, "_rebuilding", False):
             return None
+        if getattr(self, "_folding_focus", False):
+            return None
         device = self.selected_device()
         key = (device.gateway, device.description) if device is not None else None
+        if key is None:
+            # Losing the selection altogether (folding the row that carries it,
+            # or clicking empty space) is not a request to close the screen:
+            # only picking another converter is.
+            focus = getattr(self, "focus_key", None)
+            selected = self.selected_key() or ""
+            if focus and selected in ("", "gw:" + focus[0]):
+                return None
         if key == getattr(self, "debug_key", None):
             return None
         previous = getattr(self, "auto_debug", None)
@@ -4299,9 +4693,12 @@ class ObserverWindow(Gtk.ApplicationWindow):
             previous.close()
         self.auto_debug = None
         if key is None:
+            self.focus_key = None
             return None
         window = self.open_debug(auto=True)
         self.auto_debug = window
+        if window is not None:
+            self.focus_key = key
         return window
 
     def update_actions(self):
@@ -4482,9 +4879,13 @@ class ObserverWindow(Gtk.ApplicationWindow):
             parent = gateways.get(device.gateway)
             if parent is None:
                 # The original tree names a gateway by its 机位号 (the serial in
-                # 详细信息), not by its IP address.
+                # 详细信息), not by its IP address; the address now sits in the
+                # row itself, in a lighter colour, instead of hiding in a tooltip.
                 serial = device.serial or ""
-                label = serial if serial else device.gateway
+                label = GLib.markup_escape_text(serial if serial else device.gateway)
+                if device.gateway:
+                    label += ('<span foreground="#9a9aa0" size="small">   {}</span>'
+                              .format(GLib.markup_escape_text(device.gateway)))
                 hint = "{}　{}".format(serial or "机位号未知", device.gateway)
                 parent = self.tree_store.append(None, (self.icons["gateway"], label,
                                                        "gw:" + device.gateway, hint))
@@ -4493,22 +4894,78 @@ class ObserverWindow(Gtk.ApplicationWindow):
                                    device.description)
             kind = "afe" if device.description.startswith("afe_") else "inu"
             hint = "{}　{}　{}".format(device.gateway, device.description, device.serial or "")
-            self.tree_store.append(parent, (self.icons[kind], label,
+            self.tree_store.append(parent, (self.icons[kind], GLib.markup_escape_text(label),
                                             "dev:{}|{}".format(device.gateway, device.description),
                                             hint))
-        self.tree_view.expand_all()
-        if previous:
-            self.select_key(previous)
+        # A search that finds another converter rebuilds the tree; expanding
+        # every gateway here is what made a folded sidebar open by itself.
+        for gateway, row in gateways.items():
+            path = self.tree_store.get_path(row)
+            if "gw:" + gateway in self.collapsed_gateways:
+                self.tree_view.collapse_row(path)
+            else:
+                self.tree_view.expand_row(path, False)
         self._rebuilding = False
+        self.restore_selection(previous)
         self._auto_debug()
 
     def select_key(self, key):
-        def walk(model, path, _iter):
+        """Select ``key`` and report whether its row is actually on screen."""
+        found = []
+
+        def walk(model, path, _iterator):
             if model[path][2] == key:
-                self.tree_view.get_selection().select_path(path)
+                found.append(path.copy())
                 return True
             return False
+
         self.tree_store.foreach(walk)
+        if not found or not self.row_visible(found[0]):
+            return False
+        self.tree_view.get_selection().select_path(found[0])
+        return True
+
+    def row_visible(self, path):
+        """A row inside a folded gateway is in the model but not on screen."""
+        parent = path.copy()
+        while parent.get_depth() > 1:
+            if not parent.up():
+                return False
+            if not self.tree_view.row_expanded(parent):
+                return False
+        return True
+
+    def restore_selection(self, key):
+        """Keep the selection on screen, folding it up to the gateway if needed."""
+        candidates = [key]
+        focus = getattr(self, "focus_key", None)
+        if focus:
+            candidates.append("dev:{}|{}".format(*focus))
+            candidates.append("gw:" + focus[0])
+        for candidate in candidates:
+            if candidate and self.select_key(candidate):
+                return True
+        return False
+
+    def _row_collapsed(self, view, iterator, path):
+        if getattr(self, "_rebuilding", False):
+            return
+        key = self.tree_store[iterator][2]
+        self.collapsed_gateways.add(key)
+        focus = getattr(self, "focus_key", None)
+        if focus and key == "gw:" + focus[0]:
+            # Folding the gateway hides the machine's row and GTK drops the
+            # selection with it; the mark moves up to the gateway itself.
+            view.get_selection().select_path(path)
+
+    def _row_expanded(self, view, iterator, path):
+        if getattr(self, "_rebuilding", False):
+            return
+        key = self.tree_store[iterator][2]
+        self.collapsed_gateways.discard(key)
+        focus = getattr(self, "focus_key", None)
+        if focus and key == "gw:" + focus[0]:
+            self.select_key("dev:{}|{}".format(*focus))
 
     def _tree_activated(self, _view, path, _column):
         key = self.tree_store[path][2]
@@ -4549,7 +5006,12 @@ class ObserverWindow(Gtk.ApplicationWindow):
         if session is None:
             return None
         if kind == "custom":
-            return CustomListWindow(self, session)
+            # The custom list used to be built and then dropped: it was never
+            # put on the desktop, which is why the menu appeared to do nothing.
+            window = CustomListWindow(self, session)
+            window.device_key = (session.gateway, session.description)
+            self.desktop.add_child(window)
+            return window
         window = ListWindow(self, session, kind)
         window.device_key = (session.gateway, session.description)
         self.desktop.add_child(window)
@@ -4568,8 +5030,14 @@ class ObserverWindow(Gtk.ApplicationWindow):
             if not auto:
                 self.show_message("{} 没有随附调试界面。".format(session.profile.label))
             return None
-        preferred = [path for path in layouts if "调试" in path.stem] or layouts
-        window = DebugWindow(self, device.gateway, device.description, preferred[0])
+        # Observer15/20 ship 调试界面 and 电气测试界面 as separate DBGs; open the
+        # debug one and carry the electrical-test layout along as the other
+        # two pages of the same window.
+        debug_layouts = [path for path in layouts if "电气" not in path.stem] or layouts
+        test_layouts = [path for path in layouts if "电气" in path.stem]
+        preferred = [path for path in debug_layouts if "调试" in path.stem] or debug_layouts
+        window = DebugWindow(self, device.gateway, device.description, preferred[0],
+                             test_layouts[0] if test_layouts else None)
         window.device_key = (device.gateway, device.description)
         self.desktop.add_child(window)
         self.last_debug = window
@@ -4611,7 +5079,7 @@ class ObserverWindow(Gtk.ApplicationWindow):
         dialog = FtpSettingsDialog(self, host)
         if dialog.run() == Gtk.ResponseType.OK:
             dialog.save()
-            self.show_message("FTP 设置已保存 · {}".format(host))
+            self.show_message("通讯与存储设置已保存 · {}".format(host))
         dialog.destroy()
 
     def open_fault(self):
@@ -4907,6 +5375,10 @@ class ObserverWindow(Gtk.ApplicationWindow):
         queue(2200, lambda: self._st_shot("03-调试界面"))
         queue(300, self._st_schematic)
         queue(1500, lambda: self._st_shot("04-调试界面-原图"))
+        queue(300, lambda: self._st_view("test"))
+        queue(900, lambda: self._st_shot("04b-调试界面-电气测试"))
+        queue(300, lambda: self._st_view("test_schematic"))
+        queue(900, lambda: self._st_shot("04c-调试界面-电气测试原图"))
         queue(200, self._st_close_children)
         queue(300, self._st_open_scope)
         queue(3200, lambda: self._st_shot("05-示波器"))
@@ -5005,6 +5477,14 @@ class ObserverWindow(Gtk.ApplicationWindow):
             if name == "schematic":
                 button.set_active(True)
 
+    def _st_view(self, wanted):
+        window = getattr(self, "last_debug", None)
+        if window is None:
+            return
+        for name, button in window.view_buttons:
+            if name == wanted:
+                button.set_active(True)
+
     def _st_open_scp(self):
         path = next(Path(self.root).rglob("*.scp"), None)
         if path is not None:
@@ -5034,6 +5514,13 @@ class ObserverWindow(Gtk.ApplicationWindow):
             if item.get("type") == "float" and item.get("unit") and item.get("hint"):
                 scope.add_channel(session, item)
                 added += 1
+        # Show the selected-channel style in the screenshot: it is the state
+        # the operator works in when zooming one trace.
+        if scope.channel_lists:
+            listing = scope.channel_lists[0]
+            row = listing.get_row_at_index(0)
+            if row is not None:
+                listing.select_row(row)
 
     def _st_quit(self):
         Gtk.main_quit() if not self.get_application() else self.get_application().quit()
@@ -5046,9 +5533,9 @@ class CustomListWindow(MdiChild):
         self.target = []
         MdiChild.__init__(self, app.desktop, "自定义列表 : {}/{}".format(session.gateway, session.description),
                           820, 500)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.set_border_width(4)
-        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.get_style_context().add_class("toolbar")
         add = Gtk.Button(label="添加所选 >>")
         add.connect("clicked", lambda _b: self.move_selected(self.source, self.target))
         remove = Gtk.Button(label="<< 移除所选")
@@ -5059,20 +5546,31 @@ class CustomListWindow(MdiChild):
         buttons.pack_start(remove, False, False, 0)
         buttons.pack_end(show, False, False, 0)
         box.pack_start(buttons, False, False, 0)
-        panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        panes = SplitColumns(fraction=0.5)
         self.source = ItemGrid()
         self.source.family = session.family
         self.source.fill(session.definition.variables)
         target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.target_grid = ItemGrid()
         self.target_grid.family = session.family
-        target_box.pack_start(Gtk.Label(label="自定义列表", xalign=0), False, False, 2)
+        target_name = Gtk.Label(label="自定义列表", xalign=0)
+        target_name.get_style_context().add_class("card-title")
+        target_name.set_margin_start(10)
+        target_name.set_margin_top(6)
+        target_name.set_margin_bottom(6)
+        target_box.pack_start(target_name, False, False, 0)
         target_box.pack_start(self.target_grid, True, True, 0)
         source_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        source_box.pack_start(Gtk.Label(label="原始列表", xalign=0), False, False, 2)
+        source_name = Gtk.Label(label="原始列表", xalign=0)
+        source_name.get_style_context().add_class("card-title")
+        source_name.set_margin_start(10)
+        source_name.set_margin_top(6)
+        source_name.set_margin_bottom(6)
+        source_box.pack_start(source_name, False, False, 0)
         source_box.pack_start(self.source, True, True, 0)
-        panes.pack1(source_box, True, True)
-        panes.pack2(target_box, True, True)
+        panes.pack_start(source_box, True, True, 0)
+        panes.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        panes.pack_start(target_box, False, False, 0)
         box.pack_start(panes, True, True, 0)
         self.set_content(box)
 

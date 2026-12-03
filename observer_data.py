@@ -157,6 +157,45 @@ def _scope_string(data, start):
     return value, end + 1
 
 
+def write_scope(path, device, analog, digital):
+    """Write a version 100 SCP file from live captures.
+
+    ``analog`` and ``digital`` are (name, samples) pairs. Every channel is
+    padded to the longest one so the reader always sees a rectangular record;
+    the original writer does the same and stores one packed digital word per
+    sample even when there is no digital channel.
+    """
+    pairs = list(analog) + list(digital)
+    points = max((len(values) for _name, values in pairs), default=0)
+    if not pairs:
+        raise ValueError("没有可保存的通道")
+    if not 1 <= points <= 4096:
+        raise ValueError("录波点数应在 1 到 4096 之间")
+    out = bytearray()
+    out += struct.pack("<I", 100)
+    out += str(device).encode("gb18030", "replace") + b"\x00"
+    out += struct.pack("<7I", points, 0, 0, 0, 0, len(analog), len(digital))
+    for name, _values in pairs:
+        out += str(name).encode("gb18030", "replace") + b"\x00"
+    for _name, values in analog:
+        row = [float(value) if value is not None else 0.0 for value in values]
+        if len(row) < points:
+            row += [row[-1] if row else 0.0] * (points - len(row))
+        out += struct.pack("<{}f".format(points), *row[:points])
+    rows = []
+    for _name, values in digital:
+        row = [1 if value else 0 for value in values]
+        row += [0] * (points - len(row))
+        rows.append(row)
+    words = [sum(row[index] << bit for bit, row in enumerate(rows))
+             for index in range(points)] if rows else [0] * points
+    out += struct.pack("<{}I".format(points), *words)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+    return path
+
+
 def load_scope(path):
     """Read version 100 SCP analog samples and packed digital samples."""
     path = Path(path)

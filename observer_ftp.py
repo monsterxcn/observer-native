@@ -199,3 +199,15 @@ def remember_ftp(host, user, password, port=21):
     data = load_settings()
     data.setdefault("ftp", {})[host] = {"user": user, "password": password, "port": int(port)}
     save_settings(data)
+
+
+def recording_dir():
+    """Where a finished scope capture is written, configurable in 通讯与存储."""
+    raw = load_settings().get("save", {}).get("dir")
+    return Path(raw).expanduser() if raw else Path.home() / "Observer录波"
+
+
+def remember_recording_dir(path):
+    data = load_settings()
+    data.setdefault("save", {})["dir"] = str(path)
+    save_settings(data)
