@@ -55,6 +55,16 @@ class FaultError(Exception):
     """A message that can be shown to the operator."""
 
 
+def _empty_reply(error):
+    """A 550 on a listing means the folder has no records, not that it failed.
+
+    The cards answer an empty afe/fault with "550 No files found"; reporting
+    that as an error is what made an empty 故障记录 page look broken.
+    """
+    text = str(error)
+    return text.startswith("550") or "No files" in text or "not found" in text.lower()
+
+
 class FaultClient:
     """Small wrapper around ftplib with passive mode and clear errors."""
 
@@ -109,20 +119,66 @@ class FaultClient:
         self.close()
 
     # -- browsing --------------------------------------------------------
+    def _with_encoding(self, action):
+        """Run one directory operation, retrying when the card's names are not UTF-8.
+
+        The card's FTP server sends file names as GBK bytes. ftplib decodes
+        them with `encoding`, and a UnicodeDecodeError used to escape the
+        worker thread — the window stayed "busy" for ever and every later
+        refresh did nothing.
+        """
+        last = None
+        for encoding in (self.encoding, "gb18030", "latin-1"):
+            try:
+                return action(self.connect())
+            except UnicodeDecodeError as exc:
+                last = exc
+                self.close()
+                self.encoding = encoding
+        raise FaultError("FTP 目录名编码无法识别 · {}".format(last))
+
     def _listing(self, path):
-        ftp = self.connect()
+        def attempt(ftp):
+            # Tell a missing folder from an empty one: both answer 550 to a
+            # listing, but only the missing one refuses CWD.
+            try:
+                original = ftp.pwd()
+            except ftplib.all_errors:
+                original = "/"
+            try:
+                ftp.cwd(path)
+            except ftplib.error_perm as exc:
+                raise FaultError("目录 {} 不存在 · {}".format(path, exc)) from exc
+            finally:
+                try:
+                    ftp.cwd(original)
+                except ftplib.all_errors:
+                    pass
+            try:
+                entries = list(ftp.mlsd(path, facts=["type"]))
+                return [(name, facts.get("type", "file")) for name, facts in entries]
+            except UnicodeDecodeError:
+                raise
+            except (ftplib.error_perm, ftplib.error_proto, ftplib.error_temp, AttributeError) as exc:
+                # 550 here means the folder holds no records, not a failure.
+                if _empty_reply(exc):
+                    return []
+            try:
+                names = ftp.nlst(path)
+            except UnicodeDecodeError:
+                raise
+            except ftplib.error_perm as exc:
+                if _empty_reply(exc):
+                    return []
+                raise
+            return [(name.rsplit("/", 1)[-1], "file") for name in names]
+
         try:
-            entries = list(ftp.mlsd(path, facts=["type"]))
-            return [(name, facts.get("type", "file")) for name, facts in entries]
-        except (ftplib.error_perm, ftplib.error_proto, AttributeError):
-            pass
+            return self._with_encoding(attempt)
+        except FaultError:
+            raise
         except ftplib.all_errors as exc:
             raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
-        try:
-            names = ftp.nlst(path)
-        except ftplib.all_errors as exc:
-            raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
-        return [(name.rsplit("/", 1)[-1], "file") for name in names]
 
     def list_faults(self, side):
         """Records in <side>/fault, newest first."""

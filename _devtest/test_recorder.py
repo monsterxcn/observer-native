@@ -129,6 +129,28 @@ def main():
               config.analog_count == 6 and config.analog_data == 0x2000,
               "{} {}".format(config.analog_count, hex(config.analog_data)))
 
+        # The 1.5 MW and Sishui SD cards fill trigidxaddr with the first channel
+        # register. Writing a trigger channel there erased channel 1 and the
+        # drive never reported 就绪.
+        fifteen = next(item for item in PROFILES if item.key == "phase3-15mw")
+        sishui = next(item for item in PROFILES if item.key == "sishui-2mw")
+        afe = observer_scope.load_config(profile_dir(ROOT / "software", fifteen), fifteen, "afe")
+        inu = observer_scope.load_config(profile_dir(ROOT / "software", fifteen), fifteen, "inu")
+        check("the 1.5 MW afe keeps its own trigger channel register",
+              afe.trigger_channel_reg == 0x10A0, repr(afe.trigger_channel_reg))
+        check("the 1.5 MW inu has no trigger channel register",
+              inu.trigger_channel_reg is None, repr(inu.trigger_channel_reg))
+        sishui_inu = observer_scope.load_config(profile_dir(ROOT / "software", sishui),
+                                                sishui, "inu")
+        check("the Sishui inu has no trigger channel register",
+              sishui_inu.trigger_channel_reg is None, repr(sishui_inu.trigger_channel_reg))
+
+        # A block that never moved is not a capture, a moving one is.
+        check("a block of zeros is not a capture",
+              not observer_scope._has_signal({0x2000: 0, 0x2001: 0}, [0x2000, 0x2001], 2))
+        check("a moving block is a capture",
+              observer_scope._has_signal({0x2000: 7, 0x2001: 0}, [0x2000, 0x2001], 2))
+
         # -- stopping writes a named file -------------------------------
         window = bare_scope(folder)
         window.wave.channels[0].samples[:] = [1.0, 2.0, 3.0, 4.0]

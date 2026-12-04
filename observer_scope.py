@@ -213,6 +213,21 @@ def load_config(root, profile, side):
                 fields["trigger_value_reg"] = None
         except (TypeError, ValueError):
             fields["trigger_value_reg"] = None
+    # The 1.5 MW and the Sishui 2 MW put their SD-card `trigidxaddr` on the
+    # first analog channel register (inu: trigidxaddr == Achlbaseaddr). Writing
+    # a trigger channel there replaces the channel's variable address, so the
+    # drive can never finish the capture and 就绪 never appears. Those cards
+    # have no separate trigger channel register at all — their .dev carries no
+    # ParScopeDigtalTrigChl — so treat any trigger register that overlaps the
+    # channel block as absent.
+    analog_regs = fields.get("analog_regs")
+    analog_count = int(fields.get("analog_count") or 0)
+    if analog_regs is not None and analog_count:
+        channel_block = range(int(analog_regs), int(analog_regs) + analog_count)
+        for key in ("trigger_channel_reg", "trigger_position_reg", "trigger_value_reg"):
+            value = fields.get(key)
+            if value is not None and value in channel_block:
+                fields[key] = None
     return ScopeConfig(**fields)
 
 
@@ -254,14 +269,45 @@ def _write(gateway, device, items):
             write_variables(gateway, device.description, tuple(items), device=device)
 
 
+def _write_registers(gateway, device, items):
+    """Send the scope setup: one register per frame on the 3.x cards.
+
+    The field captures of the original program show every scope register
+    written in its own 14-byte frame (length, divider, run mode, start). The
+    2.0 cards also take a multi-entry frame — the port has used one for years —
+    but a multi-entry write on the 3.15 / 3.20 gateway is not the sequence the
+    firmware expects, so those cards get the original's one-per-frame form.
+    """
+    items = [(int(address) & 0xFFFF, int(value) & 0xFFFF) for address, value in items
+             if address is not None and 0 <= int(address) <= 0xFFFF]
+    if device.family == 32:
+        for item in items:
+            _write(gateway, device, [item])
+    else:
+        _write(gateway, device, items)
+
+
+def _has_signal(raw, addresses, length):
+    """True when at least one channel's block moved (a real capture, not zeros)."""
+    for start in range(0, len(addresses), length):
+        block = addresses[start:start + length]
+        first = raw.get(block[0], 0)
+        if any(raw.get(address, 0) != first for address in block[1:]):
+            return True
+        if first:
+            return True
+    return False
+
+
 def capture_block(gateway, device, config, channel_addresses, length, divider,
                   run_mode=0, trigger_channel=None, trigger_position=None,
                   trigger_value=None, qbits=None, timeout=6.0):
     """Configure one capture, start it and download the block.
 
     Returns a list of sample lists, one per selected channel, already scaled by
-    each channel's qbit. Raises ValueError when the drive never reports ready,
-    which is what the original program shows as a timeout.
+    each channel's qbit. Raises ValueError when the drive never reports ready
+    and the data area never moved, which is what the original program shows as
+    a timeout.
     """
     if not channel_addresses:
         raise ValueError("没有选择录波通道。")
@@ -277,25 +323,35 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
     setup.append((config.divider_reg, divider))
     if config.run_mode_reg is not None:
         setup.append((config.run_mode_reg, int(run_mode) & 0xFFFF))
-    if config.trigger_channel_reg is not None and trigger_channel is not None:
+    # Trigger registers are only written when an operator picked a trigger
+    # channel: the original leaves them alone, and on the cards whose trigger
+    # register shares the first channel register (see load_config) writing them
+    # would erase a channel.
+    if trigger_channel is not None and config.trigger_channel_reg is not None:
         # The register holds the digital channel number (0-7), not a variable
         # address: the field capture writes 0 there while the channels sit in
         # their own registers.
         setup.append((config.trigger_channel_reg, int(trigger_channel) & 0xFFFF))
-    if config.trigger_position_reg is not None and trigger_position is not None:
-        setup.append((config.trigger_position_reg, int(trigger_position) & 0xFFFF))
-    if config.trigger_value_reg is not None and trigger_value is not None:
-        setup.append((config.trigger_value_reg, int(trigger_value) & 0xFFFF))
-    # Every address has to fit the write frame; one bad register (the old
-    # 0x10000 placeholder) used to abort the whole recording.
-    setup = [(address, value) for address, value in setup
-             if address is not None and 0 <= int(address) <= 0xFFFF]
-    _write(gateway, device, setup)
+        if config.trigger_position_reg is not None and trigger_position is not None:
+            setup.append((config.trigger_position_reg, int(trigger_position) & 0xFFFF))
+        if config.trigger_value_reg is not None and trigger_value is not None:
+            setup.append((config.trigger_value_reg, int(trigger_value) & 0xFFFF))
+    _write_registers(gateway, device, setup)
     _write(gateway, device, [(config.start_reg, 1)])
 
+    # One address per sample, and the channels sit max_length apart in RAM.
+    addresses = []
+    for index in range(len(channel_addresses)):
+        base = config.analog_data + index * config.max_length
+        addresses.extend(range(base, base + length))
+
+    # The 3.15 / 3.20 cards do not always raise ScopeReadyFlag for an untriggered
+    # capture even though the block is filled. Wait a short while for the flag,
+    # then look at the data itself; only a block that never moved is a timeout.
     deadline = time.monotonic() + timeout
+    flags_deadline = min(deadline, time.monotonic() + 2.0)
     ready = False
-    while time.monotonic() < deadline:
+    while time.monotonic() < flags_deadline:
         try:
             with NET:
                 reply, _family = read_variables(gateway, device.description,
@@ -306,15 +362,15 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
             ready = True
             break
         time.sleep(0.05)
-    if not ready:
-        raise ValueError("录波超时：{} 秒内设备没有就绪。".format(timeout))
 
-    # One address per sample, and the channels sit max_length apart in RAM.
-    addresses = []
-    for index in range(len(channel_addresses)):
-        base = config.analog_data + index * config.max_length
-        addresses.extend(range(base, base + length))
     raw = _read_many(gateway, device, addresses)
+    if not ready and not _has_signal(raw, addresses, length):
+        # Give a slow card the rest of the timeout, then look once more.
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
+        raw = _read_many(gateway, device, addresses)
+        if not _has_signal(raw, addresses, length):
+            raise ValueError("录波超时：{} 秒内设备没有就绪。".format(timeout))
+
     result = []
     qbits = list(qbits or [])
     for index in range(len(channel_addresses)):

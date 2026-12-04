@@ -14,6 +14,7 @@ import subprocess
 import random
 import threading
 import time
+from urllib.parse import quote
 
 import gi
 
@@ -22,7 +23,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from observer_data import (load_debug, load_device, load_fault, load_parameters,  # noqa: E402
                            load_scope, write_scope)
@@ -39,7 +40,7 @@ from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # n
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -1232,8 +1233,19 @@ class AboutDialog(Gtk.Dialog):
 class InfoDialog(Gtk.Dialog):
     """Device information: the fields the original lists, and the gateway clock."""
 
+    # The 3.15 / 3.20 cards keep their real-time clock in these variables; the
+    # system words at 0x0010-0x0012 answer zero there, which is why the clock
+    # used to read 1900-01-00.
+    RTC_NAMES = ("vRTC_year", "vRTC_month", "vRTC_date",
+                 "vRTC_hour", "vRTC_minute", "vRTC_second")
+    VERSION_NAMES = ("VarSymSoftVer", "SymSoftVer")
+
     def __init__(self, parent, session, device):
         Gtk.Dialog.__init__(self, title="详细信息", parent=parent, modal=True)
+        self.session = session
+        self.device = device
+        self._stopped = False
+        self._reading = False
         side = "AFE 网侧" if session.side == "afe" else "INU 机侧"
         self.page_spec = (session.description,
                           "{} · 网关 {} · 序列号 {}".format(side, session.gateway,
@@ -1242,8 +1254,8 @@ class InfoDialog(Gtk.Dialog):
         page = page_dialog(self)
 
         # A short, bounded read: the info page is opened rarely, and 0.8 s is
-        # enough for the gateway to answer a three-word system read.
-        clock = self.clock_text(session, device)
+        # enough for the gateway to answer the clock and version addresses.
+        status = self.read_status()
         labels = {}
         columns = Gtk.Grid(column_spacing=14, row_spacing=14)
         columns.set_column_homogeneous(True)
@@ -1252,8 +1264,8 @@ class InfoDialog(Gtk.Dialog):
             ("设备名称", session.description),
             ("设备说明", device.serial or "—"),
             ("网关版本", device.firmware or "—"),
-            ("DSP版本", "—"),
-            ("设备时钟", clock),
+            ("DSP版本", status["version"]),
+            ("设备时钟", status["clock"]),
         ), labels), 0, 0, 1, 1)
         columns.attach(info_rows("设备定义", (
             ("机 型", session.profile.label),
@@ -1304,32 +1316,105 @@ class InfoDialog(Gtk.Dialog):
                                                         hexa(config.ready_reg))),
             )), 1, 0, 1, 1)
             page.add(scope)
-        page.note("机型在「其它 → 设置…」中切换；设备时钟直接读网关的系统寄存器。")
+        page.note("机型在「其它 → 设置…」中切换；设备时钟与 DSP 版本从设备读取，每秒刷新。")
+        self.version_label = labels.get("DSP版本")
+        self.clock_label = labels.get("设备时钟")
+        self.connect("destroy", self._stop_refresh)
         self.show_all()
+        GLib.timeout_add(1000, self._tick)
 
-    @staticmethod
-    def clock_text(session, device):
+    def _stop_refresh(self, *_args):
+        self._stopped = True
+
+    def _tick(self):
+        if self._stopped:
+            return False
+        if not self._reading:
+            self._reading = True
+            threading.Thread(target=self._read_worker, daemon=True).start()
+        return True
+
+    def _read_worker(self):
+        status = self.read_status()
+        GLib.idle_add(self._show_status, status)
+
+    def _show_status(self, status):
+        self._reading = False
+        if self._stopped:
+            return False
+        if self.clock_label is not None and status.get("clock"):
+            self.clock_label.set_text(status["clock"])
+        if self.version_label is not None and status.get("version"):
+            self.version_label.set_text(status["version"])
+        return False
+
+    def clock_source(self):
+        """(addresses, 'rtc'|'system', items) for this device's clock."""
+        items = [self.session.item_for(name) for name in self.RTC_NAMES]
+        if all(item is not None for item in items):
+            return [item["address"] for item in items], "rtc", items
+        return list(SYSTEM_CLOCK), "system", None
+
+    def version_item(self):
+        for name in self.VERSION_NAMES:
+            found = self.session.item_for(name)
+            if found is not None:
+                return found
+        return None
+
+    def read_status(self):
+        """Clock and DSP version in one round trip (fresh, not from the poll)."""
+        result = {"clock": "读取超时", "version": "—"}
+        addresses, mode, items = self.clock_source()
+        version = self.version_item()
+        wanted = list(addresses)
+        if version is not None and version["address"] not in wanted:
+            wanted.append(version["address"])
         try:
             with NET:
-                payload, _family = read_variables(session.gateway, session.description,
-                                                  SYSTEM_CLOCK, device=device, timeout=0.8)
-            parts = parse_clock(tuple(payload.get(address, 0) for address in SYSTEM_CLOCK)) \
-                if payload else None
-            if parts:
-                minute, second, day, hour, month, year = parts
-                return "{:d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
-                    year, month, day, hour, minute, second)
+                payload, _family = read_variables(self.session.gateway, self.session.description,
+                                                  wanted, device=self.device, timeout=0.8)
         except (OSError, ValueError):
-            pass
-        return "读取超时"
+            return result
+        if not payload:
+            return result
+        if version is not None:
+            raw = payload.get(version["address"])
+            value = decode_value(raw, version, self.session.family) if raw is not None else None
+            if value:
+                result["version"] = "{:.0f}".format(value)
+        clock = self.format_clock(payload, mode, items)
+        if clock:
+            result["clock"] = clock
+        return result
 
-    def read_clock(self, session, device):
-        GLib.idle_add(self.show_clock, self.clock_text(session, device))
-
-    def show_clock(self, text):
-        if self.clock_label is not None:
-            self.clock_label.set_text(text)
-        return False
+    def format_clock(self, payload, mode, items):
+        if mode == "rtc":
+            numbers = []
+            for item in items:
+                raw = payload.get(item["address"])
+                value = decode_value(raw, item, self.session.family) if raw is not None else None
+                numbers.append(int(round(value)) if value else 0)
+            year, month, date, hour, minute, second = numbers
+            if not (year and month and date):
+                return None
+            if year < 100:
+                year += 2000
+            return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
+                year, month, date, hour, minute, second)
+        words = tuple(payload.get(address, 0) for address in SYSTEM_CLOCK)
+        if not any(words):
+            # The 3.x cards leave the system words at zero; saying 1900-01-00
+            # is worse than admitting the clock is not there.
+            return None
+        parts = parse_clock(words)
+        if not parts:
+            return None
+        minute, second, day, hour, month, year = parts
+        if year <= 1900 and not day:
+            return None
+        return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
+            year, month, day, hour, minute, second)
 
 
 class TextDialog(Gtk.Dialog):
@@ -2348,12 +2433,22 @@ class DebugWindow(MdiChild):
         seen = set()
         for layout in self.layouts():
             for item in layout.items:
-                if item["class"] not in ("edit", "lamp") or item["device"].lower() != description:
+                if item["class"] not in ("edit", "lamp", "inputbutton", "button") \
+                        or item["device"].lower() != description:
                     continue
                 found = self._find_item(session, item["name"])
                 if found is not None and found["address"] not in seen:
                     seen.add(found["address"])
                     result.append(found["address"])
+        # 功率控制 shows the given values the device is working with right now.
+        # Those live in monitor variables that no layout row points at, so they
+        # were never polled and the input boxes froze at whatever they held
+        # when the window opened.
+        for name in ("mpr_torque_ref", "Q_given", "Q_givenMonitor", "ParTQControlMode"):
+            found = self._find_item(session, name)
+            if found is not None and found["address"] not in seen:
+                seen.add(found["address"])
+                result.append(found["address"])
         return result
 
     def _values(self, _payload, error):
@@ -2591,6 +2686,15 @@ class DiagramView(Gtk.ScrolledWindow):
         if size >= 10:
             return "{:.2f}".format(value)
         return "{:.3f}".format(value)
+
+    @staticmethod
+    def one_decimal(value):
+        """A voltage shown the way the other voltage tags are: one decimal."""
+        if value is None:
+            return "—"
+        if not math.isfinite(value):
+            return "—"
+        return "{:.1f}".format(value)
 
     @staticmethod
     def readout(value, unit=""):
@@ -3116,11 +3220,11 @@ class DiagramView(Gtk.ScrolledWindow):
         # Equal breathing room to the left edge, the breaker caption above and
         # the phase taps on the right.
         self.chip(context, 22, 158, 104, "电网电压", self.brief(grid_u), grid_u_unit, height=38)
-        self.chip(context, 22, 202, 104, "有功", self.brief(power), power_unit, height=38)
-        self.chip(context, 22, 246, 104, "无功", self.brief(reactive), reactive_unit, height=38)
+        self.chip(context, 22, 202, 104, "有功功率", self.brief(power), power_unit, height=38)
+        self.chip(context, 22, 246, 104, "无功功率", self.brief(reactive), reactive_unit, height=38)
 
         udc, udc_unit, _item = self.value("afe", ["npr_udc_sample"], ("母线", "电压"))
-        self.chip(context, 340, 150, 112, "直流母线电压", self.brief(udc), udc_unit, height=36)
+        self.chip(context, 340, 150, 112, "直流母线电压", self.one_decimal(udc), udc_unit, height=36)
         context.set_line_width(1)
         context.set_source_rgb(*self.BORDER)
         context.set_dash([2, 2])
@@ -3617,6 +3721,7 @@ class ChannelPickerDialog(Gtk.Dialog):
                         for description, address in existing}
         self.entries = []
         self._filling = False
+        self._row_height_cache = 0
 
         box = self.get_content_area()
         box.set_border_width(16)
@@ -3714,10 +3819,17 @@ class ChannelPickerDialog(Gtk.Dialog):
     def _row_height(self):
         columns = self.view.get_columns()
         if not columns or not len(self.store):
-            return 0
+            return self._row_height_cache
         area = self.view.get_background_area(
             Gtk.TreePath.new_from_string("0"), columns[0])
-        return area.height or 0
+        if area.height:
+            # Remember it: right after the store is rebuilt GTK has not laid
+            # the new rows out yet, and without a height the restore has to
+            # wait for the next idle — one frame with the list in the wrong
+            # place is exactly the flicker this is here to avoid.
+            self._row_height_cache = area.height
+            return area.height
+        return self._row_height_cache
 
     def _index_of(self, key):
         for row in self.store:
@@ -3743,24 +3855,35 @@ class ChannelPickerDialog(Gtk.Dialog):
     def _restore_anchor(self, key, offset):
         if key is None:
             return
+        # Restore inside this same callback first: GTK draws once the handler
+        # returns, so the list never appears at the top and then jumps back.
+        if self._place_anchor(key, offset):
+            self._pending_anchor = None
+            return
+        # The first fill (no row height yet) and a filter change can only be
+        # placed after GTK has laid the rows out. Use the high-idle priority so
+        # this still runs before the frame is painted.
         self._pending_anchor = (key, offset)
-        GLib.idle_add(self._apply_anchor)
+        GLib.idle_add(self._apply_anchor, priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def _place_anchor(self, key, offset):
+        index = self._index_of(key)
+        height = self._row_height()
+        if index < 0 or not height:
+            return False
+        adjustment = self.scroller.get_vadjustment()
+        value = index * height + offset
+        upper = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
+        target = max(0.0, min(value, upper))
+        adjustment.set_value(target)
+        return abs(adjustment.get_value() - target) < 1.0
 
     def _apply_anchor(self):
         pending = getattr(self, "_pending_anchor", None)
         if pending is None:
             return False
         key, offset = pending
-        index = self._index_of(key)
-        height = self._row_height()
-        if index < 0 or not height:
-            self._pending_anchor = None
-            return False
-        adjustment = self.scroller.get_vadjustment()
-        value = index * height + offset
-        upper = max(0.0, adjustment.get_upper() - adjustment.get_page_size())
-        adjustment.set_value(max(0.0, min(value, upper)))
-        if abs(adjustment.get_value() - value) < 1.0:
+        if self._place_anchor(key, offset):
             self._pending_anchor = None
         return False
 
@@ -3911,6 +4034,12 @@ class ScopeWindow(WaveViewer):
         for index in range(max(1, config.digital_count if config else 8)):
             channel.append(str(index), "数字{}".format(index + 1))
         channel.set_active_id(None if self.trigger_channel is None else str(self.trigger_channel))
+        if config is None or config.trigger_channel_reg is None:
+            # The 1.5 MW and Sishui cards have no trigger channel register of
+            # their own (the SD card's address is the first channel register),
+            # so there is nothing to write; the drive triggers itself.
+            channel.set_sensitive(False)
+            channel.set_tooltip_text("这个机型没有触发通道寄存器，设备按运行模式自动触发")
         position = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         position.set_digits(0)
         position.set_value(self.trigger_position)
@@ -4430,6 +4559,13 @@ class FaultBrowserWindow(MdiChild):
         refresh = Gtk.Button(label="刷新")
         refresh.connect("clicked", lambda _b: self.load())
         toolbar.pack_end(refresh, False, False, 2)
+        # The original opened the card's share in the desktop's file manager
+        # from its 故障记录 submenu; one button here does the same, so the rest
+        # of this window keeps its plain look.
+        sd_card = Gtk.Button(label="查看SD卡")
+        sd_card.set_tooltip_text("用系统文件管理器打开网关存储卡的 FTP 目录")
+        sd_card.connect("clicked", lambda _b: self.open_sd_card())
+        toolbar.pack_end(sd_card, False, False, 2)
 
         # A hand-allocated split, like the recorder windows: the theme's Paned
         # handle painted a 12-pixel grey column between the list and the
@@ -4501,6 +4637,40 @@ class FaultBrowserWindow(MdiChild):
             self.load()
         dialog.destroy()
 
+    def sd_url(self):
+        """ftp://user:pass@host/ for the desktop's file manager (gvfs)."""
+        settings = ftp_settings(self.host)
+        user = quote(str(settings.get("user") or "anonymous"), safe="")
+        password = str(settings.get("password") or "")
+        auth = user if not password else "{}:{}".format(user, quote(password, safe=""))
+        try:
+            port = int(settings.get("port") or 21)
+        except (TypeError, ValueError):
+            port = 21
+        host = self.host if port == 21 else "{}:{}".format(self.host, port)
+        return "ftp://{}@{}/".format(auth, host)
+
+    def open_sd_card(self):
+        """查看SD卡: hand the gateway's FTP root to the system file manager."""
+        url = self.sd_url()
+        opened = False
+        try:
+            opened = bool(Gio.AppInfo.launch_default_for_uri(url, None))
+        except GLib.Error:
+            opened = False
+        if not opened:
+            try:
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                opened = True
+            except OSError:
+                opened = False
+        if opened:
+            self.status.set_text("已在文件管理器中打开 {}".format(url))
+        else:
+            self.app.show_message("这台电脑没有能打开 FTP 地址的文件管理器，"
+                                  "可以在地址栏输入 {} 访问存储卡。".format(url))
+
     def _side_changed(self, button, side):
         if not button.get_active() or side == self.side:
             return
@@ -4523,6 +4693,8 @@ class FaultBrowserWindow(MdiChild):
                 records = client.list_faults(side)
             except (FaultError, OSError) as exc:
                 error = str(exc)
+            except Exception as exc:            # never leave the window "busy"
+                error = "读取故障记录失败 · {}".format(exc)
             finally:
                 client.close()
             GLib.idle_add(self._loaded, side, records, error)
@@ -4648,6 +4820,8 @@ class FaultBrowserWindow(MdiChild):
                         break
             except (FaultError, OSError) as exc:
                 error = str(exc)
+            except Exception as exc:            # never leave the window "busy"
+                error = "下载失败 · {}".format(exc)
             finally:
                 client.close()
             GLib.idle_add(self._downloaded, done, error, folder)
@@ -4717,6 +4891,8 @@ class FaultBrowserWindow(MdiChild):
                 fault = load_fault(path, definition)
             except (FaultError, OSError, ValueError) as exc:
                 error = str(exc)
+            except Exception as exc:            # never leave the window "busy"
+                error = "读取波形失败 · {}".format(exc)
             finally:
                 client.close()
             GLib.idle_add(self._opened, record, path, fault, error, profile_key)
@@ -4827,7 +5003,9 @@ class FtpSettingsDialog(Gtk.Dialog):
             grid = Gtk.Grid(column_spacing=10, row_spacing=8)
             for row, (keys, names) in enumerate(sorted(groups.items())):
                 choices = [profile for profile in PROFILES if profile.key in keys]
-                label = Gtk.Label(label="v{}（网侧 / 机侧）".format(choices[0].release), xalign=0)
+                # Name the row the way the device announces itself, 网侧 and
+                # 机侧 together: afe_v2.0 / inu_v2.0.
+                label = Gtk.Label(label=" / ".join(sorted(names)), xalign=0)
                 combo = Gtk.ComboBoxText()
                 for profile in choices:
                     combo.append(profile.key, "{}（{}）".format(profile.label, profile.release))
@@ -5396,7 +5574,9 @@ class ObserverWindow(Gtk.ApplicationWindow):
         if key is None:
             return
         self._pending_tree_anchor = (key, offset)
-        GLib.idle_add(self._apply_tree_anchor)
+        # High idle runs before GTK's redraw (priority 120), so the sidebar is
+        # placed while it is still being laid out instead of flashing the top.
+        GLib.idle_add(self._apply_tree_anchor, priority=GLib.PRIORITY_HIGH_IDLE)
 
     def _apply_tree_anchor(self):
         pending = getattr(self, "_pending_tree_anchor", None)
