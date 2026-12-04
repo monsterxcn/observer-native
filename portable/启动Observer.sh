@@ -27,5 +27,16 @@ trap 'rm -f -- "$observer_cache"' EXIT
     "$observer_runtime/bin/gdk-pixbuf-query-loaders" >"$observer_cache"
 export GDK_PIXBUF_MODULE_FILE="$observer_cache"
 
+observer_log=$HOME/.config/observer-native/observer.log
+set +e
 "$observer_runtime/lib/ld-linux-x86-64.so.2" --library-path "$observer_runtime/lib" \
     "$observer_runtime/bin/python3.8" "$observer_root/app/observer-native" "$@"
+observer_status=$?
+if [ "$observer_status" -ne 0 ]; then
+    printf '\n%s\n' "启动失败。详细记录写在 $observer_log。" >&2
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title=Observer --no-markup \
+            --text="启动失败，详细记录写在 $observer_log。" >/dev/null 2>&1 || true
+    fi
+fi
+exit "$observer_status"

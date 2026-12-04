@@ -39,7 +39,7 @@ from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # n
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 

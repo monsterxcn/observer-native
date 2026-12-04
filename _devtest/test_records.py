@@ -22,10 +22,16 @@ import make_records           # noqa: E402
 from mock_ftp import Server   # noqa: E402
 
 SITE = ROOT.parent / "龙源变频器Observer"
+if not SITE.is_dir():
+    SITE = ROOT / "software"
 
 
 def device_path(folder, name):
-    return SITE / folder / "devices" / name
+    path = SITE / folder / "devices" / name
+    if not path.is_file():
+        # The shipped copy names the model folders without the Chinese suffix.
+        path = next(iter(sorted(SITE.glob("*/devices/" + name))), path)
+    return path
 
 
 class RecordNameTest(unittest.TestCase):

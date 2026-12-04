@@ -38,8 +38,28 @@ def main():
     return run(args.profiles_root, args.selftest)
 
 
+LOG = Path.home() / ".config" / "observer-native" / "observer.log"
+
+
+def report(error):
+    """Leave a trace the field can read when no window ever appears."""
+    import time
+    import traceback
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as log:
+            log.write("{}  启动失败：{}\n".format(
+                time.strftime("%Y-%m-%d %H:%M:%S"), error))
+            log.write(traceback.format_exc() + "\n")
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, ImportError) as error:
-        sys.exit(str(error))
+    except SystemExit:
+        raise
+    except Exception as error:
+        report(error)
+        sys.exit("启动失败：{}\n详细记录见 {}".format(error, LOG))

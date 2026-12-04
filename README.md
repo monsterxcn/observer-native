@@ -1,4 +1,4 @@
-# 龙源 Observer 麒麟原生版 1.8.1
+# 龙源 Observer 麒麟原生版 1.8.2
 
 将龙源变频器远程调试软件 Observer 移植到银河麒麟 V10 桌面（x86_64）。界面按原程序
 的窗体定义重建，联机协议按现场抓包逐字节核对。1.5 版按确认后的效果图重排了调试界面：
@@ -7,7 +7,7 @@
 
 ## 一键启动（离线，无需安装依赖）
 
-1. 把 `observer-native-offline-1.8.1-x86_64.tar.gz` 拷到麒麟电脑，解压整个目录。
+1. 把 `observer-native-offline-1.8.2-x86_64.tar.gz` 拷到麒麟电脑，解压整个目录。
 2. 在解压目录打开终端，执行：
 
    ```sh
@@ -22,7 +22,7 @@
 如果电脑已装 `python3-gi` 和 GTK3，也可以安装更小的 DEB：
 
 ```sh
-sudo dpkg -i observer-native_1.8.1_all.deb
+sudo dpkg -i observer-native_1.8.2_all.deb
 observer-native
 ```
 
@@ -52,6 +52,17 @@ observer-native
   的 0x8000 位清零后原样回显，**回显对不上或超时都会明确报错，不会当成成功**；下发前
   一律弹出完整报文确认。
 - 不再需要“命令帧校准”：原来的占位入口已移除。
+
+## 1.8.2 修复
+
+1.8.1 装上后打不开：双击或终端执行都没有窗口。原因是 1.8.0 新增的
+`observer_scope.py` 没有被写进打包清单，程序一导入界面模块就退出。
+
+- **安装包**：打包改为按目录自动收集全部模块，并在构建时检查“界面模块引用的模块
+  是否都在包里”，少一个就直接中止构建，不再产出装不上的包。8 个模块现在全部随包。
+- **启动失败不再静默**：入口捕获所有异常，把原因和完整堆栈追加写入
+  `~/.config/observer-native/observer.log`，同时在终端给出提示；离线包的启动脚本在
+  非零退出时还会用 zenity 弹窗提示日志路径。
 
 ## 1.8.1 修复与新增
 
@@ -335,8 +346,8 @@ observer-native
 ## 交付文件
 
 ```
-release/observer-native-offline-1.8.1-x86_64.tar.gz   离线一键包
-release/observer-native_1.8.1_all.deb                 需系统已有 python3-gi/GTK3
+release/observer-native-offline-1.8.2-x86_64.tar.gz   离线一键包
+release/observer-native_1.8.2_all.deb                 需系统已有 python3-gi/GTK3
 release/SHA256SUMS                                   校验和
 ```
 

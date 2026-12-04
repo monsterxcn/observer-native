@@ -23,6 +23,8 @@ from profiles import profile_dir  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parent.parent.parent / "龙源变频器Observer"
+if not ROOT.is_dir():
+    ROOT = Path(__file__).resolve().parent.parent / "software"
 
 
 class ModelSwitchTests(unittest.TestCase):
