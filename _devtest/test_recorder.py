@@ -109,15 +109,17 @@ def main():
         check("32-bit block decodes to floats",
               observer_scope.decode_samples(words, 32) == floats,
               repr(observer_scope.decode_samples(words, 32)))
-        packed = []
-        for value in floats:
-            raw = struct.unpack("<I", struct.pack("<f", value))[0]
-            packed.extend((raw & 0xFFFF, raw >> 16))
-        check("16-bit block joins two words per float",
-              observer_scope.decode_samples(packed, 16) == floats,
-              repr(observer_scope.decode_samples(packed, 16)))
-        check("16-bit cards need twice the addresses",
-              observer_scope.words_per_sample(16) == 2
+        # A 16-bit card keeps the raw count in the low half of the word and
+        # zero in the high half; the count is signed and scaled by its qbit.
+        counts = [5260, 5237, 0xFFFF & -41, 8]
+        check("16-bit block decodes signed counts",
+              observer_scope.decode_samples(counts, 16) == [5260.0, 5237.0, -41.0, 8.0],
+              repr(observer_scope.decode_samples(counts, 16)))
+        check("16-bit counts are scaled by the qbit",
+              observer_scope.decode_samples([5260, -41], 16, 3) == [657.5, -5.125],
+              repr(observer_scope.decode_samples([5260, -41], 16, 3)))
+        check("one address per sample on every card",
+              observer_scope.words_per_sample(16) == 1
               and observer_scope.words_per_sample(32) == 1)
         config = observer_scope.load_config(
             profile_dir(ROOT / "software",

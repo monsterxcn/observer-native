@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --app-bg: #eef0f3;
+    --card: #ffffff;
+    --line: #dcdfe4;
+    --ink: #1d2129;
+    --muted: #7a808c;
+    --blue: #0b63ce;
+    --blue-soft: #e8f0fd;
+    --green: #1aad4c;
+    --red: #d63333;
+    --mono: "Cascadia Mono", "Consolas", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    font-size: 14px;
+  }
+  .wrap { display: flex; flex-direction: column; gap: 26px; }
+  h2 {
+    font-size: 15px; font-weight: 600; margin: 0 0 4px;
+  }
+  .note { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; line-height: 1.7; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+  }
+  .stage {
+    background: var(--app-bg);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  /* ---------- toolbar ---------- */
+  .toolbar {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; padding: 8px 10px; margin-bottom: 10px;
+  }
+  .btn {
+    border: 1px solid var(--line); background: #fbfbfc; border-radius: 8px;
+    padding: 6px 14px; font-size: 13px; color: var(--ink); white-space: nowrap;
+  }
+  .btn.primary { border-color: #b9cfe9; background: var(--blue-soft); color: var(--blue); font-weight: 600; }
+  .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; color: var(--red); font-size: 12.5px; padding-right: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+  .wave {
+    height: 120px; border: 1px solid var(--line); border-radius: 10px; background: #fff;
+    background-image: linear-gradient(#eef1f5 1px, transparent 1px), linear-gradient(90deg, #eef1f5 1px, transparent 1px);
+    background-size: 100% 30px, 60px 100%;
+  }
+  /* ---------- dialog ---------- */
+  .dialog {
+    width: 460px; background: var(--card); border: 1px solid #c9ccd2;
+    border-radius: 10px; box-shadow: 0 8px 24px rgba(20, 25, 35, .13); overflow: hidden;
+  }
+  .titlebar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 12px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 13.5px;
+  }
+  .close { color: var(--muted); font-size: 15px; }
+  .body { padding: 14px 16px 6px; }
+  .group { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px 14px; margin-bottom: 12px; }
+  .group > .legend {
+    font-size: 12.5px; color: var(--muted); padding: 0 6px; margin: -20px 0 8px 4px;
+    background: var(--card); display: inline-block;
+  }
+  .row { display: flex; align-items: center; gap: 10px; margin: 9px 0; }
+  .row > label { width: 74px; color: #3c414b; font-size: 13px; flex: none; }
+  .field {
+    flex: 1; border: 1px solid #c9ccd2; border-radius: 6px; background: #fff;
+    padding: 5px 8px; font-size: 13px; font-family: var(--mono);
+  }
+  .combo { position: relative; }
+  .combo .field { display: block; padding-right: 26px; font-family: inherit; }
+  .combo::after {
+    content: "▾"; position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+    color: var(--muted); font-size: 11px; pointer-events: none;
+  }
+  .radios { display: grid; grid-template-columns: 86px 86px; gap: 6px 12px; }
+  .radio { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+  .ring {
+    width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid #9aa0aa; flex: none;
+    display: grid; place-items: center;
+  }
+  .ring.on { border-color: var(--blue); }
+  .ring.on::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); }
+  .slider { flex: 1; }
+  .track { height: 4px; border-radius: 2px; background: #dfe3e9; position: relative; }
+  .knob {
+    position: absolute; left: 0; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+    border-radius: 50%; background: #fff; border: 2px solid var(--blue);
+  }
+  .ticks { display: flex; justify-content: space-between; color: #b3b8c1; font-size: 10px; margin-top: 4px; }
+  .percent { width: 42px; text-align: right; font-family: var(--mono); font-size: 13px; }
+  .footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; }
+  /* ---------- lists ---------- */
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .panel-title { font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+  .list { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; font-size: 13px; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid #f0f2f5; }
+  .item:last-child { border-bottom: 0; }
+  .box {
+    width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid #a8adb6; flex: none;
+    display: grid; place-items: center; font-size: 10px; color: #fff;
+  }
+  .box.on { background: var(--blue); border-color: var(--blue); }
+  .box.on::after { content: "✓"; }
+  .tag { margin-left: auto; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .dim { color: #b3b8c1; }
+  .hl { background: var(--blue-soft); }
+  .bad { color: var(--red); }
+  .good { color: var(--green); }
+  /* ---------- tree ---------- */
+  .tree-stage { display: grid; grid-template-columns: 232px 1fr; gap: 16px; align-items: start; }
+  .tree {
+    background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 6px 0;
+    font-size: 12.5px; height: 268px; overflow: hidden; position: relative;
+  }
+  .gw { padding: 7px 10px 7px 8px; color: #3c414b; font-weight: 600; }
+  .gw .ip { color: #9a9aa0; font-weight: 400; font-size: 11px; margin-left: 6px; }
+  .dev { padding: 6px 10px 6px 26px; color: #3c414b; display: flex; align-items: center; gap: 6px; }
+  .dev.sel { background: var(--blue-soft); color: var(--blue); }
+  .dev .dot-small { width: 6px; height: 6px; border-radius: 50%; background: #c9ced6; }
+  .dev.afe .dot-small { background: #0b4fb3; }
+  .dev.inu .dot-small { background: #0f7a4a; }
+  .slide { animation: slide 3.2s ease-in-out infinite; }
+  @keyframes slide {
+    0%, 18%   { transform: translateY(0); opacity: .99; }
+    30%, 55%  { transform: translateY(0); opacity: .99; }
+    65%, 85%  { transform: translateY(0); opacity: .99; }
+    100%      { transform: translateY(0); opacity: .99; }
+  }
+  .pop { animation: pop 3.2s ease-in-out infinite; }
+  @keyframes pop {
+    0%, 22%   { background: #fff6d8; }
+    35%, 100% { background: transparent; }
+  }
+  .shift { }
+  .stable { animation: stable 3.2s ease-in-out infinite; }
+  @keyframes stable {
+    0%, 30%   { background: var(--blue-soft); }
+    46%, 100% { background: var(--blue-soft); }
+  }
+  .incoming { animation: incoming 3.2s ease-in-out infinite; }
+  @keyframes incoming {
+    0%, 42%   { background: #f3f4f7; }
+    52%, 90%  { background: #fff6d8; }
+    100%      { background: #fff6d8; }
+  }
+  .explain { display: flex; flex-direction: column; gap: 10px; }
+  .explain h3 { font-size: 13px; margin: 0; }
+  .explain p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.75; }
+  .opt { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: #3c414b; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg span { padding: 4px 12px; font-size: 12.5px; }
+  .seg .on { background: var(--blue-soft); color: var(--blue); font-weight: 600; }
+  .kbd {
+    font-family: var(--mono); font-size: 11.5px; background: #f3f4f7; border: 1px solid var(--line);
+    border-radius: 4px; padding: 1px 5px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <section>
+    <h2>一、示波器工具栏：按钮分左右</h2>
+    <p class="note">左：开始录波 / 停止并保存、清屏；右：编辑通道…、采样配置…。录波状态指示放回按钮左边，和上一版一致。</p>
+    <div class="stage">
+      <div class="toolbar">
+        <span class="pill"><span class="dot"></span>录波中</span>
+        <span class="btn primary">停止并保存</span>
+        <span class="btn">清屏</span>
+        <span class="spacer"></span>
+        <span class="btn">编辑通道…</span>
+        <span class="btn">采样配置…</span>
+      </div>
+      <div class="wave"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>二、采样配置（按原版字段重做）</h2>
+    <p class="note">
+      原版的“设置”里是采样长度、采样分频、运行模式（自动 / 数字1 / 数字2 / 模拟1 / 模拟2）、触发通道、触发位置、触发值。
+      这些正好对应设备详细信息里的 长度 / 分频 / 运行模式 / 触发通道 / 触发位置 / 触发值 六个地址。
+    </p>
+    <div class="stage" style="display:flex; justify-content:center;">
+      <div class="dialog">
+        <div class="titlebar"><span>示波器配置</span><span class="close">✕</span></div>
+        <div class="body">
+          <div class="group">
+            <div class="legend">设置</div>
+            <div class="row">
+              <label>采样长度</label>
+              <span class="field">200</span>
+            </div>
+            <div class="row">
+              <label>采样分频</label>
+              <span class="field">1</span>
+            </div>
+            <div class="row" style="align-items:flex-start;">
+              <label style="padding-top:2px;">运行模式</label>
+              <div class="radios">
+                <span class="radio"><span class="ring on"></span>自动</span>
+                <span></span>
+                <span class="radio"><span class="ring"></span>数字1</span>
+                <span class="radio"><span class="ring"></span>数字2</span>
+                <span class="radio"><span class="ring"></span>模拟1</span>
+                <span class="radio"><span class="ring"></span>模拟2</span>
+              </div>
+            </div>
+            <div class="row">
+              <label>触发通道</label>
+              <div class="combo" style="flex:1;"><span class="field">不触发</span></div>
+            </div>
+            <div class="row">
+              <label>触发位置</label>
+              <div class="slider">
+                <div class="track"><div class="knob"></div></div>
+                <div class="ticks"><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div>
+              </div>
+              <span class="percent">0%</span>
+            </div>
+            <div class="row">
+              <label>触发值</label>
+              <span class="field">0</span>
+            </div>
+          </div>
+        </div>
+        <div class="footer">
+          <span class="btn">取消</span>
+          <span class="btn primary">确定</span>
+        </div>
+      </div>
+    </div>
+    <p class="note" style="margin-top:10px;">
+      采样长度上限取设备的 maxsamplelen（这台是 1024）；选“数字/模拟”模式时，触发通道下拉里只列对应类型的通道。
+      触发位置用百分比，落到设备是采样点序号。
+    </p>
+  </section>
+
+  <section>
+    <h2>三、编辑通道：勾选后保持滚动位置</h2>
+    <p class="note">勾中的通道仍然置顶，但视图不再跳回开头——列表重建后按原来的滚动量还原，相邻几行原地不动。</p>
+    <div class="cols">
+      <div>
+        <div class="panel-title bad">现在：每勾一次就跳回顶部</div>
+        <div class="list">
+          <div class="item hl"><span class="box on"></span>T_given<span class="tag">0x1010</span></div>
+          <div class="item"><span class="box"></span>npr_ugqp_flt<span class="tag">0x1801</span></div>
+          <div class="item"><span class="box"></span>npr_ugdp<span class="tag">0x1817</span></div>
+          <div class="item"><span class="box"></span>mpr_zhuansu<span class="tag">0x1820</span></div>
+          <div class="item"><span class="box"></span>npr_temphigh<span class="tag">0x1831</span></div>
+          <div class="item dim">… 当前正在看的这几行 …</div>
+        </div>
+        <p class="note" style="margin-top:8px;">视图滚到第 <span class="kbd">40</span> 行，勾一个 → 回到第 <span class="kbd">1</span> 行，要再滚回去。</p>
+      </div>
+      <div>
+        <div class="panel-title good">改后：位置保留</div>
+        <div class="list">
+          <div class="item hl"><span class="box on"></span>T_given<span class="tag">0x1010</span></div>
+          <div class="item"><span class="box on"></span>npr_ugdp<span class="tag">0x1817</span></div>
+          <div class="item"><span class="box on"></span>npr_ugqp_flt<span class="tag">0x1801</span></div>
+          <div class="item"><span class="box"></span>mpr_zhuansu<span class="tag">0x1820</span></div>
+          <div class="item"><span class="box"></span>npr_temphigh<span class="tag">0x1831</span></div>
+          <div class="item dim">… 勾中的去了上面，下面的行没动 …</div>
+        </div>
+        <p class="note" style="margin-top:8px;">滚动量按像素还原，连续勾相邻的几行不用再定位。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>四、设备树：排序 + 刷新不挪位置</h2>
+    <p class="note">
+      设置里加一项“设备树排序：机位号 / IP”。排序是确定的，所以新搜到一台不会让已有行换位置；
+      另外重建后按像素还原滚动量，当前打开的那台始终停在原处。
+    </p>
+    <div class="stage">
+      <div style="display:flex; gap:14px; align-items:center; margin-bottom:12px;">
+        <span class="opt">设备树排序</span>
+        <span class="seg"><span class="on">机位号</span><span>IP 地址</span></span>
+        <span class="note" style="margin:0;">　左图：搜索刷新时，XZ28 保持在原位，新设备插到自己该在的位置。</span>
+      </div>
+      <div class="tree-stage">
+        <div class="tree">
+          <div class="stable" style="border-radius:8px; margin:0 4px; padding-bottom:2px;">
+            <div class="gw">XZ04<span class="ip">10.1.51.154</span></div>
+            <div class="dev afe"><span class="dot-small"></span>网侧 afe_v2.0</div>
+            <div class="dev inu"><span class="dot-small"></span>机侧 inu_v2.0</div>
+          </div>
+          <div class="shift">
+            <div class="gw">XZ28<span class="ip">10.1.50.65</span></div>
+            <div class="dev afe sel"><span class="dot-small"></span>网侧 afe_v3.15</div>
+            <div class="dev inu"><span class="dot-small"></span>机侧 inu_v3.15</div>
+          </div>
+          <div class="incoming" style="border-radius:8px; margin:0 4px;">
+            <div class="gw">XZ42<span class="ip">10.1.51.237</span></div>
+            <div class="dev afe"><span class="dot-small"></span>网侧 afe_v3.15</div>
+            <div class="dev inu"><span class="dot-small"></span>机侧 inu_v3.15</div>
+          </div>
+        </div>
+        <div class="explain">
+          <h3>刷新时怎么保证不跑</h3>
+          <p>
+            ① 排序键固定（机位号或 IP），同样一组设备每次排出来的顺序完全一致，新设备插在它该在的位置，
+            不会把别人的行挤走。<br>
+            ② 重建前记下滚动条的像素位置和当前选中的行，重建后先还原像素位置；只有当选中行被挤出可视区时，
+            才用 <span class="kbd">scroll_to_cell</span> 把它拉回来。<br>
+            ③ 折叠/展开状态照旧保留，当前打开调试界面的那台仍然高亮。
+          </p>
+          <p style="color:#3c414b;">
+            这样搜到新网关时，左边最多是“多出两行”，你现在看的那几行不会上下跳。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

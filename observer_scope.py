@@ -6,9 +6,18 @@ length and divider, starts the recorder and then downloads the whole block
 from the converter's RAM (模拟数据地址). A 500 ms variable poll cannot show a
 mains sine; a block captured by the drive at 采样分频 can.
 
-The register layout is the one the card ships in its SD-card configuration
-(`config.ini`, sections `afe_scope` / `inu_scope`), which is also what the
-original 详细信息 dialog lists.
+Two sources describe that layout, and they agree: the .dev file the model
+ships (ParScopeCh1Index, ParScopeDataLen, ParScopeFreqDiv, ScopeRunMode,
+ScopeReadyFlag …) and the SD-card `config.ini` (`afe_scope` / `inu_scope`),
+which additionally names the RAM window (Adatabaseaddr). The .dev wins where
+both exist because it is per side: 网侧 keeps its channel registers at 0x10A7
+while 机侧 keeps them at 0x10C8, and writing the wrong side's base put the
+channels on top of another parameter block.
+
+Samples are 16-bit signed counts on the v2.0 cards and float32 on the 3.15 /
+3.20 cards. The counts are scaled by the recorded variable's qbit, which is
+what the field captures show the original doing (0x1817 = 5260 counts,
+qbit 3 → 657 V).
 """
 
 from collections import namedtuple
@@ -27,15 +36,32 @@ ScopeConfig = namedtuple(
     "trigger_position_reg trigger_value_reg run_mode_reg start_reg ready_reg source")
 
 
-# The 2.0 MW cards built before the SD-card configuration existed: the values
-# are the ones the original program prints on its 详细信息 page for inu_v2.0.
+# The 2.0 MW cards built before the SD-card configuration existed. The channel,
+# length, divider and trigger registers are overwritten by the device's .dev
+# file; 0x2000 / 1024 and the 0x9007 start command come from the field captures
+# (the original writes 0x9007 = 1 and then reads four 1024-address channels at
+# 0x2000, 0x2400, 0x2800 and 0x2c00).
 _DEFAULT_2MW = dict(max_length=1024, analog_count=4, digital_count=8,
                     analog_regs=0x10C8, digital_regs=0x10CC, bit_regs=0x10D4,
-                    analog_data=0x2000, digital_data=0x3000,
+                    analog_data=0x2000, digital_data=0x4000,
                     length_reg=0x10DD, divider_reg=0x10DF,
                     trigger_channel_reg=0x10DC, trigger_position_reg=0x10DE,
-                    trigger_value_reg=0x10000, run_mode_reg=0x10E0,
+                    trigger_value_reg=None, run_mode_reg=0x10E0,
                     start_reg=0x9007, ready_reg=0x1801)
+
+# .dev parameter name -> ScopeConfig field. The v2.0 cards keep these in the
+# parameter block; the 3.15 / 3.20 cards keep the same names.
+_SCOPE_PARAMS = (
+    ("ParScopeCh1Index", "analog_regs"),
+    ("ParScopeDigtalTrig1", "digital_regs"),
+    ("ParScopeDigtalBit1", "bit_regs"),
+    ("ParScopeDigtalTrigChl", "trigger_channel_reg"),
+    ("ParScopeDataLen", "length_reg"),
+    ("ParScopeDataSaveDly", "trigger_position_reg"),
+    ("ParScopeFreqDiv", "divider_reg"),
+    ("ScopeRunMode", "run_mode_reg"),
+    ("ScopeReadyFlag", "ready_reg"),
+)
 
 
 def _number(fields, key):
@@ -66,7 +92,7 @@ def _config_from_file(path, side):
     if fields is None:
         return None
     try:
-        return ScopeConfig(
+        return dict(
             max_length=_number(fields, "maxsamplelen") or 1024,
             analog_count=_number(fields, "achlcount") or 0,
             digital_count=_number(fields, "dchlcount") or 0,
@@ -88,47 +114,138 @@ def _config_from_file(path, side):
         return None
 
 
-def load_config(root, profile, side):
-    """The scope layout of one model folder, or the 2.0 MW default."""
-    root = Path(root)
+def _config_from_sd(root, side):
+    """The SD-card layout, when the model folder ships one."""
     candidates = (
-        (root / "SD" / "config.ini", side),
-        (root / "SD卡" / "新网关SD卡" / "config.ini", side),
-        (root / "SD卡" / "老网关SD卡" / "{}.ini".format(side), "scope"),
-        (root / "{}.ini".format(side), "scope"),
+        (Path(root) / "SD" / "config.ini", side),
+        (Path(root) / "SD卡" / "新网关SD卡" / "config.ini", side),
+        (Path(root) / "SD卡" / "老网关SD卡" / "{}.ini".format(side), "scope"),
+        (Path(root) / "{}.ini".format(side), "scope"),
     )
     for path, section_side in candidates:
         found = _config_from_file(path, section_side if section_side != "scope" else side)
-        if found is not None and found.analog_data is not None:
+        if found is not None and found.get("analog_data") is not None:
             return found
+    return None
+
+
+def _model_dir(root, profile):
+    """The model folder, whether the caller passed it or the models root.
+
+    The UI and the simulator hand over `profile_dir(root, profile)`; nothing
+    distinguishes that from a models root, so try both spellings.
+    """
+    root = Path(root)
+    if (root / "devices").is_dir() or (root / "SD").is_dir() or (root / "SD卡").is_dir():
+        return root
+    from profiles import profile_dir
+    return profile_dir(root, profile)
+
+
+def _config_from_dev(root, profile, side):
+    """Scope registers from the .dev the model ships, which is per side.
+
+    ``root`` may be the models root or an already-resolved model folder.
+    """
+    root = _model_dir(root, profile)
+    try:
+        from observer_data import load_device
+    except ImportError:
+        return None
+    path = root / "devices" / "{}_v{}.dev".format(side, profile.revision)
+    if not path.is_file():
+        return None
+    try:
+        definition = load_device(path)
+    except (OSError, ValueError):
+        return None
+    names = {}
+    for item in definition.parameters + definition.variables:
+        name = item.get("name")
+        if name and name not in names:
+            names[name] = item.get("address")
+    if names.get("ParScopeCh1Index") is None:
+        return None
+    fields = {}
+    for name, key in _SCOPE_PARAMS:
+        address = names.get(name)
+        if address is not None:
+            fields[key] = address
+    analog_count = 0
+    while names.get("ParScopeCh{}Index".format(analog_count + 1)) is not None:
+        analog_count += 1
+    digital_count = 0
+    while names.get("ParScopeDigtalTrig{}".format(digital_count + 1)) is not None:
+        digital_count += 1
+    if analog_count:
+        fields["analog_count"] = analog_count
+    if digital_count:
+        fields["digital_count"] = digital_count
+    return fields
+
+
+def load_config(root, profile, side):
+    """The scope layout of one model's side: .dev first, SD card, then default.
+
+    ``root`` may be the models root or an already-resolved model folder.
+    """
+    root = _model_dir(root, profile)
     fields = dict(_DEFAULT_2MW)
     fields["source"] = "内置（2.0 MW 旧网关）"
+    sd = _config_from_sd(root, side)
+    if sd is not None:
+        fields.update({key: value for key, value in sd.items() if value is not None})
+        fields["source"] = sd["source"]
+    dev = _config_from_dev(root, profile, side)
+    if dev:
+        # The .dev is per side and names every channel register, so it wins
+        # for the registers and the channel counts alike; the SD card only
+        # supplied the RAM window and the counts when no .dev exists.
+        for key, value in dev.items():
+            if value is not None:
+                fields[key] = value
+    # No v2.0 / 3.15 / 3.20 definition carries a trigger-value register. The
+    # old default (0x10000) is not a valid address and made every recording
+    # stop at once with 写地址超出范围.
+    if fields.get("trigger_value_reg") is not None:
+        try:
+            if not 0 <= int(fields["trigger_value_reg"]) <= 0xFFFF:
+                fields["trigger_value_reg"] = None
+        except (TypeError, ValueError):
+            fields["trigger_value_reg"] = None
     return ScopeConfig(**fields)
 
 
-def words_per_sample(family):
-    """32-bit cards store one float per address; 16-bit cards two words."""
-    return 1 if family == 32 else 2
+def sample_width(family):
+    """Bytes per sample: 16-bit cards keep counts, 32-bit cards keep floats."""
+    return 2 if family == 16 else 4
 
 
-def decode_samples(words, family):
-    """Raw address values -> engineering numbers for one channel."""
+def words_per_sample(_family=16):
+    """Every card keeps one address per sample; kept for the callers that ask."""
+    return 1
+
+
+def decode_samples(words, family, qbit=0):
+    """Raw address values -> engineering numbers for one channel.
+
+    A 16-bit card stores the variable's raw count in the low half of the word
+    and zero in the high half; the count is signed and scaled by its qbit.
+    Pairing the two halves into a float (the 1.8.x behaviour) is what turned a
+    clean sine into the sawtooth the field reported.
+    """
     if family == 32:
         values = [struct.unpack("<f", struct.pack("<I", word & 0xFFFFFFFF))[0]
                   for word in words]
-    else:
-        values = []
-        for index in range(0, len(words) - 1, 2):
-            packed = struct.pack("<HH", words[index] & 0xFFFF, words[index + 1] & 0xFFFF)
-            values.append(struct.unpack("<f", packed)[0])
-        # A 16-bit card that keeps signed counts instead of floats shows up as
-        # non-finite floats or absurd engineering values; fall back to int16.
-        if any(not math.isfinite(value) or abs(value) > 1e7 for value in values):
-            values = []
-            for word in words:
-                word &= 0xFFFF
-                values.append(float(word - 0x10000 if word & 0x8000 else word))
-    return [value if math.isfinite(value) else 0.0 for value in values]
+        return [value if math.isfinite(value) else 0.0 for value in values]
+    values = []
+    for word in words:
+        raw = word & 0xFFFF
+        if raw & 0x8000:
+            raw -= 0x10000
+        values.append(math.ldexp(raw, -int(qbit)) if qbit else float(raw))
+    return values
+
 
 
 def _write(gateway, device, items):
@@ -138,13 +255,13 @@ def _write(gateway, device, items):
 
 
 def capture_block(gateway, device, config, channel_addresses, length, divider,
-                  run_mode=0, trigger_channel=0, trigger_position=0,
-                  trigger_value=0, timeout=6.0):
+                  run_mode=0, trigger_channel=None, trigger_position=None,
+                  trigger_value=None, qbits=None, timeout=6.0):
     """Configure one capture, start it and download the block.
 
-    Returns a list of sample lists, one per selected channel. Raises ValueError
-    when the drive never reports ready, which is what the original program
-    shows as a timeout.
+    Returns a list of sample lists, one per selected channel, already scaled by
+    each channel's qbit. Raises ValueError when the drive never reports ready,
+    which is what the original program shows as a timeout.
     """
     if not channel_addresses:
         raise ValueError("没有选择录波通道。")
@@ -160,16 +277,19 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
     setup.append((config.divider_reg, divider))
     if config.run_mode_reg is not None:
         setup.append((config.run_mode_reg, int(run_mode) & 0xFFFF))
-    if config.trigger_channel_reg is not None:
-        # The trigger register shares the first channel register in both SD
-        # card layouts, so it wants the selected channel's variable address,
-        # not its index.
-        index = max(0, min(int(trigger_channel), len(channel_addresses) - 1))
-        setup.append((config.trigger_channel_reg, int(channel_addresses[index]) & 0xFFFF))
-    if config.trigger_position_reg is not None:
+    if config.trigger_channel_reg is not None and trigger_channel is not None:
+        # The register holds the digital channel number (0-7), not a variable
+        # address: the field capture writes 0 there while the channels sit in
+        # their own registers.
+        setup.append((config.trigger_channel_reg, int(trigger_channel) & 0xFFFF))
+    if config.trigger_position_reg is not None and trigger_position is not None:
         setup.append((config.trigger_position_reg, int(trigger_position) & 0xFFFF))
-    if config.trigger_value_reg is not None:
+    if config.trigger_value_reg is not None and trigger_value is not None:
         setup.append((config.trigger_value_reg, int(trigger_value) & 0xFFFF))
+    # Every address has to fit the write frame; one bad register (the old
+    # 0x10000 placeholder) used to abort the whole recording.
+    setup = [(address, value) for address, value in setup
+             if address is not None and 0 <= int(address) <= 0xFFFF]
     _write(gateway, device, setup)
     _write(gateway, device, [(config.start_reg, 1)])
 
@@ -189,19 +309,20 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
     if not ready:
         raise ValueError("录波超时：{} 秒内设备没有就绪。".format(timeout))
 
-    per_channel = words_per_sample(device.family) * length
+    # One address per sample, and the channels sit max_length apart in RAM.
     addresses = []
     for index in range(len(channel_addresses)):
         base = config.analog_data + index * config.max_length
-        addresses.extend(range(base, base + per_channel))
+        addresses.extend(range(base, base + length))
     raw = _read_many(gateway, device, addresses)
     result = []
-    width = words_per_sample(device.family)
+    qbits = list(qbits or [])
     for index in range(len(channel_addresses)):
-        start = index * per_channel
-        words = [raw.get(address, 0) for address in addresses[start:start + per_channel]]
-        result.append(decode_samples(words, device.family))
+        words = [raw.get(address, 0) for address in addresses[index * length:(index + 1) * length]]
+        qbit = qbits[index] if index < len(qbits) else 0
+        result.append(decode_samples(words, device.family, qbit))
     return result
+
 
 
 def _read_many(gateway, device, addresses):

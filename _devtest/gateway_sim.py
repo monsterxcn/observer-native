@@ -224,12 +224,13 @@ class Side:
             for point in range(length):
                 value = amplitude * math.sin(
                     2 * math.pi * frequency * point / float(length) + phase)
-                raw = struct.unpack("<I", struct.pack("<f", value))[0]
                 if self.family == 32:
-                    self.values[base + point] = raw
+                    self.values[base + point] = struct.unpack(
+                        "<I", struct.pack("<f", value))[0]
                 else:
-                    self.values[base + 2 * point] = raw & 0xFFFF
-                    self.values[base + 2 * point + 1] = raw >> 16
+                    # 16-bit cards keep the raw signed count, one per address;
+                    # decode_samples scales it back by the channel's qbit.
+                    self.values[base + point] = int(round(value)) & 0xFFFF
         self.values[scope.ready_reg] = 1
 
 
