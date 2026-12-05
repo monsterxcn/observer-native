@@ -16,7 +16,7 @@ from ipaddress import IPv4Address, IPv4Network
 
 def announcement(sequence, description="afe_v3.15", device_id=3, family=32,
                  address="10.9.0.5", serial="S1", firmware="V1", with_address=True,
-                 extra=b""):
+                 clock=None, extra=b""):
     """Build a gateway discovery reply exactly as captured from the field."""
     tags = struct.pack("<HH", 2, 0)
     if with_address:
@@ -27,6 +27,8 @@ def announcement(sequence, description="afe_v3.15", device_id=3, family=32,
     tags += struct.pack("<HH", 6, len(payload)) + payload
     tags += struct.pack("<HH", 7, 2) + struct.pack("<H", device_id)
     tags += struct.pack("<HH", 8, 2) + struct.pack("<H", family)
+    if clock is not None:
+        tags += struct.pack("<HH", 9, 6) + struct.pack("<3H", *clock)
     tags += struct.pack("<HH", 10, len(firmware) + 1) + firmware.encode("ascii") + b"\x00"
     return struct.pack("<HH", sequence, len(tags)) + tags + extra
 
@@ -134,6 +136,22 @@ class FieldTests(unittest.TestCase):
         fields, error = link._announcement_fields(bytes(packet), 7)
         self.assertIsNone(fields)
         self.assertEqual(error, "长度字段不符")
+
+    def test_announcement_carries_the_gateway_clock(self):
+        # Words taken from the 2026-12-04 capture: 19:57:32 on 2026-12-04. The
+        # drive's own vRTC_* variables read 2001-03-132 54:140:140 there, which
+        # is why the page now uses tag 9.
+        words = (0x3920, 0x0413, 0x7E0B)
+        found = link.parse_announcement(announcement(0, clock=words), 0,
+                                        source_ip="10.9.0.5")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.clock, words)
+        self.assertEqual(link.parse_clock(found.clock), (57, 32, 4, 19, 12, 2026))
+
+    def test_announcement_without_a_clock(self):
+        found = link.parse_announcement(announcement(0), 0, source_ip="10.9.0.5")
+        self.assertIsNotNone(found)
+        self.assertIsNone(found.clock)
 
 
 class TargetTests(unittest.TestCase):

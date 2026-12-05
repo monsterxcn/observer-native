@@ -129,13 +129,29 @@ class RecordFileTest(unittest.TestCase):
             client.close()
             server.stop()
 
-    def test_missing_directory_is_reported(self):
+    def test_ftp_without_cwd(self):
+        # The card in the field answers 500 to CWD but lists afe/fault fine;
+        # the 1.8.4 probe turned that into "目录不存在" and the page came up
+        # empty. Listing must not depend on CWD.
+        server = Server(self.folder, supports_cwd=False).start()
+        client = observer_ftp.FaultClient("127.0.0.1", port=server.port,
+                                          user="anonymous", password="x", timeout=3)
+        try:
+            records = client.list_faults("afe")
+            self.assertEqual(len(records), 3)
+        finally:
+            client.close()
+            server.stop()
+
+    def test_missing_directory_is_empty(self):
+        # The cards answer 550 both for "no records" and "no such folder"; the
+        # page shows an empty list either way instead of an error nobody can
+        # act on. Probing with CWD (1.8.4) broke cards that refuse CWD.
         server = Server(Path(self.folder) / "empty").start()
         (Path(self.folder) / "empty").mkdir(exist_ok=True)
         client = observer_ftp.FaultClient("127.0.0.1", port=server.port, timeout=3)
         try:
-            with self.assertRaises(observer_ftp.FaultError):
-                client.list_faults("afe")
+            self.assertEqual(client.list_faults("afe"), [])
         finally:
             client.close()
             server.stop()

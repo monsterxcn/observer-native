@@ -151,6 +151,54 @@ def main():
         check("a moving block is a capture",
               observer_scope._has_signal({0x2000: 7, 0x2001: 0}, [0x2000, 0x2001], 2))
 
+        # -- the start register -----------------------------------------
+        # The 3.15 / 3.20 cards never write a start register: the capture of
+        # the original (1.5 MW, 2026-12-04) writes only length, divider and run
+        # mode, and 0xB807 from the SD card is not acknowledged by the gateway.
+        # Writing it made every 1.5 MW / Sishui capture fail with
+        # "网关未确认这条写命令".
+        import collections as _collections
+        Fake = _collections.namedtuple("Fake", "description family")
+        fields = dict(max_length=1024, analog_count=2, digital_count=0,
+                      analog_regs=0x1000, digital_regs=0x1010, bit_regs=0x1020,
+                      analog_data=0x2000, digital_data=0x3000,
+                      length_reg=0x10A1, divider_reg=0x10A3,
+                      trigger_channel_reg=None, trigger_position_reg=None,
+                      trigger_value_reg=None, run_mode_reg=0x10A5,
+                      start_reg=0xB807, ready_reg=0x1801, source="test")
+        saved = (observer_scope._write_registers, observer_scope._write,
+                 observer_scope._read_many)
+        calls = {"registers": [], "writes": []}
+        try:
+            observer_scope._write_registers = (
+                lambda gateway, device, items: calls["registers"].append(list(items)))
+            observer_scope._write = (
+                lambda gateway, device, items: calls["writes"].append(list(items)))
+            observer_scope._read_many = (
+                lambda gateway, device, addresses: {address: index % 7
+                                                    for index, address in enumerate(addresses)})
+            config = observer_scope.ScopeConfig(**fields)
+            block = observer_scope.capture_block(None, Fake("inu_v3.15", 32), config,
+                                                 [0x1800, 0x1801], 4, 1, timeout=0.0)
+            check("a 3.x capture writes no start register",
+                  calls["writes"] == [], repr(calls["writes"]))
+            written = [address for item in calls["registers"] for address, _value in item]
+            check("0xB807 is not among the setup writes",
+                  0xB807 not in written, repr([hex(item) for item in written]))
+            check("the moving block is accepted", len(block) == 2 and len(block[0]) == 4,
+                  repr(block))
+            calls["writes"][:] = []
+            config16 = observer_scope.ScopeConfig(**dict(fields, start_reg=0x9007))
+            observer_scope.capture_block(None, Fake("afe_v2.0", 16), config16,
+                                         [0x1800, 0x1801], 4, 1, timeout=0.0)
+            check("a 2.0 capture still writes 0x9007 = 1",
+                  any(item == (0x9007, 1)
+                      for call in calls["writes"] for item in call),
+                  repr(calls["writes"]))
+        finally:
+            (observer_scope._write_registers, observer_scope._write,
+             observer_scope._read_many) = saved
+
         # -- stopping writes a named file -------------------------------
         window = bare_scope(folder)
         window.wave.channels[0].samples[:] = [1.0, 2.0, 3.0, 4.0]

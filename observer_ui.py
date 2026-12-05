@@ -9,6 +9,7 @@ from ipaddress import IPv4Address
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import random
@@ -28,19 +29,20 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, PangoCairo  # n
 from observer_data import (load_debug, load_device, load_fault, load_parameters,  # noqa: E402
                            load_scope, write_scope)
 import fault_codes  # noqa: E402
+import observer_log  # noqa: E402
 from observer_ftp import (FaultClient, FaultError, ftp_settings, load_settings,  # noqa: E402
                           recording_dir, remember_ftp, remember_recording_dir,
                           save_settings)
 from observer_link import (NET, SYSTEM_CLOCK, SYSTEM_GATEWAY_RESET, clock_words, diagnose_network,
-                           discover_devices, list_discovery_interfaces, parse_clock,
-                           read_variables, write_request, write_variables)
+                           discover_devices, gateway_clock, list_discovery_interfaces,
+                           parse_clock, read_variables, write_request, write_variables)
 from observer_scope import capture_block, load_config as load_scope_config  # noqa: E402
 from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # noqa: E402
                            fmt_value, wave_from_fault, wave_from_scope)
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -849,6 +851,7 @@ class Session:
         self.providers = {}
         self.thread = None
         self.stopped = False
+        self._last_error = None
         self.items = self.definition.parameters + self.definition.variables
         self.by_name = {}
         for item in self.items:
@@ -894,6 +897,13 @@ class Session:
                                                           sorted(addresses), device=self.device)
                 except (OSError, ValueError) as exc:
                     error = str(exc)
+            # Log a read failure when it starts (or changes), not every 500 ms:
+            # an unplugged gateway would otherwise fill the whole log file.
+            if error != self._last_error:
+                self._last_error = error
+                if error:
+                    observer_log.warning("读取 {} 失败 · {}".format(
+                        self.description, error), tag="link")
             GLib.idle_add(self._apply, payload, error, providers)
             time.sleep(max(self.cycle, 300) / 1000.0)
 
@@ -1233,11 +1243,9 @@ class AboutDialog(Gtk.Dialog):
 class InfoDialog(Gtk.Dialog):
     """Device information: the fields the original lists, and the gateway clock."""
 
-    # The 3.15 / 3.20 cards keep their real-time clock in these variables; the
-    # system words at 0x0010-0x0012 answer zero there, which is why the clock
-    # used to read 1900-01-00.
-    RTC_NAMES = ("vRTC_year", "vRTC_month", "vRTC_date",
-                 "vRTC_hour", "vRTC_minute", "vRTC_second")
+    # The gateway announces its own clock in tag 9 (see gateway_clock); the
+    # drive's vRTC_* variables are not maintained on the 3.x cards and the
+    # system words at 0x0010-0x0012 answer zero there.
     VERSION_NAMES = ("VarSymSoftVer", "SymSoftVer")
 
     def __init__(self, parent, session, device):
@@ -1246,6 +1254,9 @@ class InfoDialog(Gtk.Dialog):
         self.device = device
         self._stopped = False
         self._reading = False
+        self._ticks = 0
+        self._last_clock = None
+        self._version = None
         side = "AFE 网侧" if session.side == "afe" else "INU 机侧"
         self.page_spec = (session.description,
                           "{} · 网关 {} · 序列号 {}".format(side, session.gateway,
@@ -1253,21 +1264,24 @@ class InfoDialog(Gtk.Dialog):
                           session.side, session.profile.release)
         page = page_dialog(self)
 
-        # A short, bounded read: the info page is opened rarely, and 0.8 s is
-        # enough for the gateway to answer the clock and version addresses.
+        # The clock is the gateway's own, taken from announcement tag 9 (see
+        # observer_link.gateway_clock): the drive's vRTC_* variables are not
+        # maintained on the 3.x cards, which is where the nonsense
+        # "2020-02-133 04:85:85" came from. The DSP version still comes from
+        # the variable the .dev names.
         status = self.read_status()
         labels = {}
-        columns = Gtk.Grid(column_spacing=14, row_spacing=14)
-        columns.set_column_homogeneous(True)
-        columns.set_valign(Gtk.Align.START)
-        columns.attach(info_rows("设备", (
+        top = Gtk.Grid(column_spacing=14, row_spacing=14)
+        top.set_column_homogeneous(True)
+        top.set_valign(Gtk.Align.START)
+        top.attach(info_rows("设备信息", (
             ("设备名称", session.description),
-            ("设备说明", device.serial or "—"),
+            ("序列号", device.serial or "—"),
             ("网关版本", device.firmware or "—"),
-            ("DSP版本", status["version"]),
-            ("设备时钟", status["clock"]),
+            ("DSP 版本", status["version"] or "—"),
+            ("设备时钟", status["clock"] or "读取中…"),
         ), labels), 0, 0, 1, 1)
-        columns.attach(info_rows("设备定义", (
+        top.attach(info_rows("定义信息", (
             ("机 型", session.profile.label),
             ("版本", session.profile.release),
             ("ID 号", str(device.device_id)),
@@ -1275,8 +1289,8 @@ class InfoDialog(Gtk.Dialog):
             ("参数 / 变量", "{} / {}".format(len(session.definition.parameters),
                                           len(session.definition.variables))),
         )), 1, 0, 1, 1)
-        page.add(columns)
-        self.set_default_size(780, 620)
+        page.add(top)
+        self.set_default_size(980, 640)
         root = getattr(parent, "root", Path("software"))
         try:
             config = load_scope_config(profile_dir(root, session.profile),
@@ -1284,45 +1298,41 @@ class InfoDialog(Gtk.Dialog):
         except (OSError, ValueError):
             config = None
         if config is not None:
-            def hexa(value):
-                return "0x{:04X}".format(value) if value is not None else "—"
-
-            analog_regs = ", ".join(hexa(config.analog_regs + index)
-                                    for index in range(max(0, config.analog_count)))
-            analog_data = ", ".join(hexa(config.analog_data + index * config.max_length)
-                                    for index in range(max(0, config.analog_count)))
-            digital_regs = ", ".join(hexa(config.digital_regs + index)
-                                     for index in range(max(0, config.digital_count))) or "—"
-            digital_bits = ", ".join(hexa(config.bit_regs + index)
-                                     for index in range(max(0, config.digital_count))) or "—"
-            scope = Gtk.Grid(column_spacing=14, row_spacing=14)
-            scope.set_column_homogeneous(True)
-            scope.set_valign(Gtk.Align.START)
-            scope.attach(info_rows("模拟通道", (
+            # Three equal cards on the second row: the digital channels and the
+            # sampling addresses were sharing one card and the long address
+            # lists squeezed both.
+            bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
+            bottom.set_column_homogeneous(True)
+            bottom.set_valign(Gtk.Align.START)
+            bottom.attach(info_rows("模拟信号", (
                 ("通道个数", "{} 个".format(config.analog_count)),
-                ("通道地址", analog_regs or "—"),
-                ("数据地址", analog_data or "—"),
+                ("通道地址", self.span_text(config.analog_regs, config.analog_count)),
+                ("数据块起点", self.hexa(config.analog_data)),
             )), 0, 0, 1, 1)
-            scope.attach(info_rows("数字通道与采样地址", (
-                ("数字通道", "{} 个".format(config.digital_count)),
-                ("通道 / 比特", "{}　{}".format(digital_regs, digital_bits)),
-                ("数字数据", hexa(config.digital_data)),
-                ("长度 / 分频", "{} / {}".format(hexa(config.length_reg),
-                                              hexa(config.divider_reg))),
-                ("触发通道 / 位置", "{} / {}".format(hexa(config.trigger_channel_reg),
-                                                 hexa(config.trigger_position_reg))),
-                ("运行 / 启动 / 就绪", "{} / {} / {}".format(hexa(config.run_mode_reg),
-                                                        hexa(config.start_reg),
-                                                        hexa(config.ready_reg))),
+            bottom.attach(info_rows("数字信号", (
+                ("通道个数", "{} 个".format(config.digital_count)),
+                ("通道地址", self.span_text(config.digital_regs, config.digital_count)),
+                ("比特地址", self.span_text(config.bit_regs, config.digital_count)),
+                ("数据块起点", self.hexa(config.digital_data)),
             )), 1, 0, 1, 1)
-            page.add(scope)
-        page.note("机型在「其它 → 设置…」中切换；设备时钟与 DSP 版本从设备读取，每秒刷新。")
-        self.version_label = labels.get("DSP版本")
+            bottom.attach(info_rows("采样地址", (
+                ("长度寄存器", self.hexa(config.length_reg)),
+                ("分频寄存器", self.hexa(config.divider_reg)),
+                ("运行 / 启动", "{} / {}".format(self.hexa(config.run_mode_reg),
+                                              self.hexa(config.start_reg))),
+                ("就绪寄存器", self.hexa(config.ready_reg)),
+                ("触发通道 / 位置", "{} / {}".format(self.hexa(config.trigger_channel_reg),
+                                                 self.hexa(config.trigger_position_reg))),
+            )), 2, 0, 1, 1)
+            page.add(bottom)
+        page.note("机型在「其它 → 设置…」中切换；设备时钟取自网关公告报文，每秒刷新。")
+        self.version_label = labels.get("DSP 版本")
         self.clock_label = labels.get("设备时钟")
         self.connect("destroy", self._stop_refresh)
         self.show_all()
         GLib.timeout_add(1000, self._tick)
 
+    # -- refresh ---------------------------------------------------------
     def _stop_refresh(self, *_args):
         self._stopped = True
 
@@ -1331,29 +1341,43 @@ class InfoDialog(Gtk.Dialog):
             return False
         if not self._reading:
             self._reading = True
-            threading.Thread(target=self._read_worker, daemon=True).start()
+            self._ticks += 1
+            # The version does not change; read it at once and then rarely.
+            want_version = self._version is None or self._ticks % 15 == 0
+            threading.Thread(target=self._read_worker, args=(want_version,),
+                             daemon=True).start()
         return True
 
-    def _read_worker(self):
-        status = self.read_status()
-        GLib.idle_add(self._show_status, status)
+    def _read_worker(self, want_version=False):
+        result = {"clock": None, "version": None}
+        try:
+            with NET:
+                parts = gateway_clock(self.session.gateway, self.session.description,
+                                      self.device, timeout=0.8)
+            if parts:
+                result["clock"] = self.format_parts(parts)
+        except (OSError, ValueError) as exc:
+            observer_log.warning("读取设备时钟失败 · {}".format(exc), tag="info")
+        if want_version:
+            result["version"] = self.read_version()
+        GLib.idle_add(self._show_status, result)
 
     def _show_status(self, status):
         self._reading = False
         if self._stopped:
             return False
-        if self.clock_label is not None and status.get("clock"):
-            self.clock_label.set_text(status["clock"])
-        if self.version_label is not None and status.get("version"):
-            self.version_label.set_text(status["version"])
+        clock = status.get("clock")
+        if self.clock_label is not None:
+            if clock is not None:
+                self.clock_label.set_text(clock)
+                self._last_clock = clock
+            elif self._last_clock is None:
+                self.clock_label.set_text("设备未应答")
+        version = status.get("version")
+        if version is not None and self.version_label is not None:
+            self.version_label.set_text(version)
+            self._version = version
         return False
-
-    def clock_source(self):
-        """(addresses, 'rtc'|'system', items) for this device's clock."""
-        items = [self.session.item_for(name) for name in self.RTC_NAMES]
-        if all(item is not None for item in items):
-            return [item["address"] for item in items], "rtc", items
-        return list(SYSTEM_CLOCK), "system", None
 
     def version_item(self):
         for name in self.VERSION_NAMES:
@@ -1362,59 +1386,59 @@ class InfoDialog(Gtk.Dialog):
                 return found
         return None
 
-    def read_status(self):
-        """Clock and DSP version in one round trip (fresh, not from the poll)."""
-        result = {"clock": "读取超时", "version": "—"}
-        addresses, mode, items = self.clock_source()
-        version = self.version_item()
-        wanted = list(addresses)
-        if version is not None and version["address"] not in wanted:
-            wanted.append(version["address"])
+    def read_version(self):
+        item = self.version_item()
+        if item is None:
+            return "—"
         try:
             with NET:
                 payload, _family = read_variables(self.session.gateway, self.session.description,
-                                                  wanted, device=self.device, timeout=0.8)
-        except (OSError, ValueError):
-            return result
-        if not payload:
-            return result
-        if version is not None:
-            raw = payload.get(version["address"])
-            value = decode_value(raw, version, self.session.family) if raw is not None else None
-            if value:
-                result["version"] = "{:.0f}".format(value)
-        clock = self.format_clock(payload, mode, items)
-        if clock:
-            result["clock"] = clock
+                                                  [item["address"]], device=self.device,
+                                                  timeout=0.8)
+        except (OSError, ValueError) as exc:
+            observer_log.warning("读取 DSP 版本失败 · {}".format(exc), tag="info")
+            return "—"
+        raw = (payload or {}).get(item["address"])
+        value = decode_value(raw, item, self.session.family) if raw is not None else None
+        return "{:.0f}".format(value) if value else "—"
+
+    def read_status(self):
+        """Clock and version for the first paint (fresh, not from the poll)."""
+        result = {"clock": None, "version": self.read_version()}
+        try:
+            with NET:
+                parts = gateway_clock(self.session.gateway, self.session.description,
+                                      self.device, timeout=0.8)
+            if parts:
+                result["clock"] = self.format_parts(parts)
+        except (OSError, ValueError) as exc:
+            observer_log.warning("读取设备时钟失败 · {}".format(exc), tag="info")
+        self._version = result["version"] if result["version"] != "—" else None
+        self._last_clock = result["clock"]
         return result
 
-    def format_clock(self, payload, mode, items):
-        if mode == "rtc":
-            numbers = []
-            for item in items:
-                raw = payload.get(item["address"])
-                value = decode_value(raw, item, self.session.family) if raw is not None else None
-                numbers.append(int(round(value)) if value else 0)
-            year, month, date, hour, minute, second = numbers
-            if not (year and month and date):
-                return None
-            if year < 100:
-                year += 2000
-            return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
-                year, month, date, hour, minute, second)
-        words = tuple(payload.get(address, 0) for address in SYSTEM_CLOCK)
-        if not any(words):
-            # The 3.x cards leave the system words at zero; saying 1900-01-00
-            # is worse than admitting the clock is not there.
-            return None
-        parts = parse_clock(words)
-        if not parts:
-            return None
+    @staticmethod
+    def format_parts(parts):
         minute, second, day, hour, month, year = parts
-        if year <= 1900 and not day:
+        if not (year and month and day):
             return None
+        if year < 100:
+            year += 2000
         return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
             year, month, day, hour, minute, second)
+
+    @staticmethod
+    def hexa(value):
+        return "0x{:04X}".format(value) if value is not None else "—"
+
+    @classmethod
+    def span_text(cls, base, count):
+        count = int(count or 0)
+        if base is None or count <= 0:
+            return "—"
+        if count == 1:
+            return cls.hexa(base)
+        return "{}–{}".format(cls.hexa(base), cls.hexa(base + count - 1))
 
 
 class TextDialog(Gtk.Dialog):
@@ -2228,7 +2252,11 @@ class DebugWindow(MdiChild):
             if pair is None:
                 continue
             entry, _item = pair
-            if entry.has_focus() or getattr(entry, "typed", False):
+            # Only a value the operator is typing may stay put; merely having
+            # the focus (the first entry takes it when the window opens) must
+            # not freeze the reading, which is what kept 功率控制 at the values
+            # read when the window was created.
+            if getattr(entry, "typed", False):
                 continue
             value, _unit, _item = self.diagram.value(kind, names, keywords)
             text = "" if value is None else self.diagram.brief(value)
@@ -3475,6 +3503,10 @@ class WaveViewer(MdiChild):
         self.ruler = {}
         self.drawing_button = None
         self.footer_text = footer
+        # A failure notice outranks the rotating operation hint: an operator who
+        # moved the mouse over the plot used to lose the reason the capture
+        # failed. The notice stays until the next explicit action.
+        self.footer_notice = None
         self.value_labels = {}
         if not hasattr(self, "show_values"):
             self.show_values = False
@@ -3594,6 +3626,17 @@ class WaveViewer(MdiChild):
         count = len(self.wave.channels)
         return "{} 个项目　选中 1 个项目　滚轮缩放横轴 · Ctrl+滚轮缩放纵轴 · 拖动平移 · 双击复位".format(count)
 
+    def set_notice(self, text):
+        """Show a status/failure line that the cursor hint must not replace."""
+        self.footer_notice = text
+        if hasattr(self, "footer"):
+            self.footer.set_text(text)
+
+    def clear_notice(self):
+        self.footer_notice = None
+        if hasattr(self, "footer"):
+            self.footer.set_text(self.footer_text or self.default_footer())
+
     def channel_block(self, title, channels):
         block = card(title, "{} 个".format(len(channels)))
         listing = Gtk.ListBox()
@@ -3696,7 +3739,8 @@ class WaveViewer(MdiChild):
         self.ruler["Y2"].set_text(fmt_value(y2))
         self.ruler["ΔX"].set_text(str(abs(x2 - x1)))
         self.ruler["ΔY"].set_text(fmt_value(None if y1 is None or y2 is None else y2 - y1))
-        self.footer.set_text(self.footer_text or "{} 个通道 · 游标 {}".format(len(self.wave.channels), x2))
+        if not self.footer_notice:
+            self.footer.set_text(self.footer_text or "{} 个通道 · 游标 {}".format(len(self.wave.channels), x2))
 
     def close(self):
         self.plot.cursor_listeners = []
@@ -4083,7 +4127,7 @@ class ScopeWindow(WaveViewer):
             self.trigger_position = int(position.get_value())
             self.trigger_value = int(value.get_value())
             self.wave.divider = 500 * self.divider
-            self.footer.set_text(
+            self.set_notice(
                 "采样配置：{} 点 / 分频 {}（{} ms）/ {}{}".format(
                     self.length, self.divider, self.length * 500 * self.divider / 1000.0,
                     ("自动" if self.run_mode == 0 else "数字/模拟模式 {}".format(self.run_mode)),
@@ -4133,10 +4177,21 @@ class ScopeWindow(WaveViewer):
         session = self.channels[0][0]
         config = load_scope_config(profile_dir(self.app.root, session.profile),
                                    session.profile, session.side)
-        if len(self.channels) > config.analog_count:
-            self.app.show_message("这台设备最多录 {} 个模拟通道，请先移除多余的通道。".format(
-                config.analog_count))
-            return
+        # The drive has a fixed number of channel registers (4 on the 2.0 cards,
+        # 6 on the 3.x cards). Refusing to record because the list held one more
+        # channel than that left the operator with no waveform at all; keep the
+        # first channels the device supports and say what was skipped.
+        limit = max(1, int(config.analog_count or 0))
+        if len(self.channels) > limit:
+            dropped = len(self.channels) - limit
+            self.channels = self.channels[:limit]
+            self.rebuild_channels()
+            self.app.show_message(
+                "这台设备最多录 {} 个模拟通道，本次只录前 {} 个（已忽略 {} 个）。".format(
+                    limit, limit, dropped))
+            observer_log.warning(
+                "录波通道超出设备上限：{} 保留，{} 忽略（{}）".format(
+                    limit, dropped, session.description), tag="scope")
         self.config = config
         self.length = max(2, min(self.length, config.max_length))
         self.divider = max(1, self.divider)
@@ -4152,8 +4207,25 @@ class ScopeWindow(WaveViewer):
             args=(session, config, addresses, qbits), daemon=True)
         self.worker.start()
         self.refresh_recording_ui()
-        self.footer.set_text("录波中 · {} 点 / 分频 {} · 设备侧采样".format(
+        self.set_notice("录波中 · {} 点 / 分频 {} · 设备侧采样".format(
             self.length, self.divider))
+        observer_log.info("开始录波 {} · {} 点 · 分频 {} · {} 个通道".format(
+            session.description, self.length, self.divider, len(addresses)), tag="scope")
+
+    def rebuild_channels(self):
+        """Rebuild the plot channels after trimming self.channels."""
+        self.wave.channels = []
+        self.value_labels = {}
+        for index, (session, item) in enumerate(self.channels):
+            label = item["name"] or item.get("hint") or ""
+            channel = WaveChannel(label, [],
+                                  CHANNEL_COLORS[index % len(CHANNEL_COLORS)],
+                                  item.get("unit", ""), digital=(item.get("type") == "bit"))
+            channel.address = item["address"]
+            channel.hint = "{}  ·  0x{:04X}".format(item.get("hint") or label, item["address"])
+            self.wave.channels.append(channel)
+        self.plot.set_data(self.wave)
+        self.rebuild_panel()
 
     def stop_recording(self, reason="", save=True):
         self.recording = False
@@ -4205,8 +4277,9 @@ class ScopeWindow(WaveViewer):
         self.recording = False
         self.stop_event.set()
         self.refresh_recording_ui()
+        observer_log.error("录波失败 · {}".format(text), tag="scope")
         self.app.show_message("录波失败 · {}".format(text))
-        self.footer.set_text("录波失败 · {}".format(text))
+        self.set_notice("录波失败 · {}".format(text))
         return False
 
     def capture_finished(self):
@@ -4231,14 +4304,17 @@ class ScopeWindow(WaveViewer):
         try:
             write_scope(path, self.description, analog, digital)
         except (OSError, ValueError) as exc:
+            observer_log.exception("录波保存失败 {}".format(path), tag="scope")
             self.app.show_message("录波保存失败 · {}".format(exc))
             return None
         points = max((len(channel.samples) for channel in self.wave.channels), default=0)
+        observer_log.info("录波已保存 {} · {} 点".format(path, points), tag="scope")
         self.app.show_message("{}录波已保存 · {} 点 · {}".format(reason, points, path))
-        self.footer.set_text("已保存 {} 点 · {}".format(points, path))
+        self.set_notice("已保存 {} 点 · {}".format(points, path))
         return path
 
     def clear_wave(self, *_args):
+        self.clear_notice()
         for channel in self.wave.channels:
             del channel.samples[:]
         self.last_block = []
@@ -4251,6 +4327,12 @@ class ScopeWindow(WaveViewer):
         result, seen = [], set()
         for device in self.app.devices:
             if device.gateway != self.gateway or device.description in seen:
+                continue
+            # One scope window records one side of one gateway: the capture
+            # writes every channel address into that device's own channel
+            # registers, so offering the sibling side's variables here only
+            # produced recordings that wrote the wrong side's addresses.
+            if self.description and device.description != self.description:
                 continue
             session = self.app.session_for(device)
             if session is None:
@@ -4296,7 +4378,7 @@ class ScopeWindow(WaveViewer):
         self.rebuild_panel()
         self.footer_text = "{} 个通道　滚轮缩放横轴 · Ctrl+滚轮缩放纵轴 · 拖动平移 · 双击复位".format(
             len(self.wave.channels))
-        self.footer.set_text(self.footer_text)
+        self.clear_notice()
         self.ensure(session)
         self.refresh_recording_ui()
 
@@ -4637,39 +4719,45 @@ class FaultBrowserWindow(MdiChild):
             self.load()
         dialog.destroy()
 
+    # The desktop's own file manager first: Kylin ships peony (UKUI), and the
+    # gvfs URL is what these understand. launch_default_for_uri() claimed
+    # success while nothing appeared, so it is only a last resort below.
+    FILE_MANAGERS = ("peony", "nautilus", "dolphin", "thunar", "nemo", "caja", "pcmanfm")
+
     def sd_url(self):
-        """ftp://user:pass@host/ for the desktop's file manager (gvfs)."""
+        """ftp://host/ — the card's FTP root, no credentials in the URL.
+
+        The cards serve the directory anonymously; leaving the login out also
+        lets the file manager ask for one when a site does define it.
+        """
         settings = ftp_settings(self.host)
-        user = quote(str(settings.get("user") or "anonymous"), safe="")
-        password = str(settings.get("password") or "")
-        auth = user if not password else "{}:{}".format(user, quote(password, safe=""))
         try:
             port = int(settings.get("port") or 21)
         except (TypeError, ValueError):
             port = 21
         host = self.host if port == 21 else "{}:{}".format(self.host, port)
-        return "ftp://{}@{}/".format(auth, host)
+        return "ftp://{}/".format(host)
 
     def open_sd_card(self):
         """查看SD卡: hand the gateway's FTP root to the system file manager."""
         url = self.sd_url()
-        opened = False
-        try:
-            opened = bool(Gio.AppInfo.launch_default_for_uri(url, None))
-        except GLib.Error:
-            opened = False
-        if not opened:
+        commands = [[name, url] for name in self.FILE_MANAGERS if shutil.which(name)]
+        if shutil.which("gio"):
+            commands.append(["gio", "open", url])
+        if shutil.which("xdg-open"):
+            commands.append(["xdg-open", url])
+        for command in commands:
             try:
-                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL,
+                subprocess.Popen(command, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
-                opened = True
             except OSError:
-                opened = False
-        if opened:
-            self.status.set_text("已在文件管理器中打开 {}".format(url))
-        else:
-            self.app.show_message("这台电脑没有能打开 FTP 地址的文件管理器，"
-                                  "可以在地址栏输入 {} 访问存储卡。".format(url))
+                continue
+            observer_log.info("查看SD卡 {} · 启动 {}".format(url, command[0]), tag="ftp")
+            self.status.set_text("已在 {} 中打开 {}".format(command[0], url))
+            return
+        observer_log.warning("查看SD卡失败：没有可用的文件管理器 · {}".format(url), tag="ftp")
+        self.app.show_message("这台电脑没有能打开 FTP 地址的文件管理器，"
+                              "可以在文件管理器的地址栏输入 {} 访问存储卡。".format(url))
 
     def _side_changed(self, button, side):
         if not button.get_active() or side == self.side:
@@ -4714,12 +4802,21 @@ class FaultBrowserWindow(MdiChild):
                                entry["name"] if entry else "手册未收录",
                                record])
         if error:
+            observer_log.error("读取故障记录失败 {} · {}".format(self.host, error), tag="ftp")
             self.status.set_text(error)
             self.app.show_message(error)
         elif records:
+            observer_log.info("故障记录 {} · {} · {} 条".format(
+                self.host, self.side, len(records)), tag="ftp")
             self.status.set_text("{} 条记录 · {}".format(len(records), self.side))
             self.view.get_selection().select_path(Gtk.TreePath.new_from_string("0"))
+            # Fill the right-hand cards from the first row now instead of
+            # waiting for a second selection event: on the cards the row was
+            # already current, so "changed" never fired and the page looked
+            # empty even though the list had records.
+            self.show_detail()
         else:
+            observer_log.info("故障记录 {} · {} · 目录为空".format(self.host, self.side), tag="ftp")
             self.status.set_text("{} 目录中没有故障记录。".format(self.side))
         return False
 
@@ -4743,10 +4840,16 @@ class FaultBrowserWindow(MdiChild):
         return fault_codes.describe_any(record.side, record.code)
 
     def selected_record(self):
-        model, row = self.view.get_selection().get_selected()
-        if row is None:
+        # The list allows Ctrl/Shift multi-select for downloading, and
+        # Gtk.TreeSelection.get_selected() only works in SINGLE mode: it
+        # returned None (with a GTK critical) for every click, so the detail
+        # cards stayed empty and 查看波形 stayed grey. get_selected_rows()
+        # works in both modes.
+        selection = self.view.get_selection()
+        model, rows = selection.get_selected_rows()
+        if not rows:
             return None
-        return model[row][3]
+        return model[rows[0]][3]
 
     def selected_records(self):
         """Every highlighted row, in list order (Ctrl / Shift multi-select)."""
@@ -4833,9 +4936,11 @@ class FaultBrowserWindow(MdiChild):
         if self.removed:
             return False
         if error:
+            observer_log.error("下载故障记录失败 {} · {}".format(self.host, error), tag="ftp")
             self.status.set_text(error)
             self.app.show_message(error)
         elif paths:
+            observer_log.info("下载故障记录 {} 个到 {}".format(len(paths), folder), tag="ftp")
             self.status.set_text("已下载 {} 个文件到 {}".format(len(paths), folder))
             self.app.show_message("已下载 {} 个故障记录文件到 {}".format(len(paths), folder))
         return False
@@ -4904,9 +5009,12 @@ class FaultBrowserWindow(MdiChild):
         if self.removed:
             return False
         if error or fault is None:
+            observer_log.error("打开故障记录波形失败 {} · {} · {}".format(
+                self.host, record.name, error), tag="ftp")
             self.status.set_text(error or "波形读取失败")
             self.app.show_message(error or "波形读取失败")
             return False
+        observer_log.info("打开故障记录 {} · {}".format(self.host, record.name), tag="ftp")
         self.status.set_text("已打开 {}".format(record.name))
         window = FaultWindow(self.app, path, fault, profile_key=profile_key, browser=self, downloaded=True)
         window.device_key = (self.host, self.description)
@@ -5093,10 +5201,19 @@ class ObserverWindow(Gtk.ApplicationWindow):
         self.selftest_dir = None
         self.selftest_dialog = None
         self.selftest_queue = []
+        observer_log.setup(version=APP_VERSION, root=self.root)
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(page)
         page.pack_start(self.build_menu(), False, False, 0)
+        # A capture or fault record dragged from the file manager opens in the
+        # same windows as 文件 → 打开. GTK delivers the URIs to the window when
+        # no child claims them.
+        self.drag_dest_set(Gtk.DestDefaults.ALL,
+                           [Gtk.TargetEntry.new("text/uri-list", 0, 0),
+                            Gtk.TargetEntry.new("text/plain", 0, 1)],
+                           Gdk.DragAction.COPY)
+        self.connect("drag-data-received", self._drop_files)
         workspace = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         workspace.set_position(232)
         page.pack_start(workspace, True, True, 0)
@@ -5394,22 +5511,8 @@ class ObserverWindow(Gtk.ApplicationWindow):
 
     @staticmethod
     def log_search(devices, error, trace):
-        """Keep the last search in a log file; an on-site failure must be explainable."""
-        try:
-            from observer_ftp import SETTINGS
-            path = SETTINGS.parent / "observer.log"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists() and path.stat().st_size > 200000:
-                path.unlink()
-            lines = ["--- {} ---".format(time.strftime("%Y-%m-%d %H:%M:%S"))]
-            lines.extend(trace or [])
-            if error:
-                lines.append("错误：{}".format(error))
-            lines.append("结果：{} 个设备".format(len(devices)))
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-        except OSError:
-            pass
+        """Keep every search in observer.log, not only its own section."""
+        observer_log.log_search(trace, error, devices)
 
     def search_done(self, devices, error, trace):
         self.searching = False
@@ -5809,6 +5912,42 @@ class ObserverWindow(Gtk.ApplicationWindow):
             self.open_path(path)
         else:
             dialog.destroy()
+
+    def _drop_files(self, _widget, _context, _x, _y, data, info, _time):
+        """Open files dropped from the desktop file manager (drag-and-drop)."""
+        paths = []
+        if info == 0:
+            try:
+                uris = data.get_uris() or ()
+            except (AttributeError, TypeError):
+                uris = ()
+            for uri in uris:
+                try:
+                    found, _host = GLib.filename_from_uri(uri)
+                except (TypeError, GLib.Error):
+                    continue
+                if found:
+                    paths.append(Path(found))
+        else:
+            text = data.get_text() or ""
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("file://"):
+                    try:
+                        found, _host = GLib.filename_from_uri(line)
+                    except (TypeError, GLib.Error):
+                        continue
+                    line = found or ""
+                if line:
+                    paths.append(Path(line))
+        for path in paths:
+            if path.is_dir():
+                continue
+            observer_log.info("拖放打开 {}".format(path), tag="ui")
+            self.open_path(path)
+        return True
 
     def open_path(self, path):
         suffix = path.suffix.lower()
@@ -6312,6 +6451,13 @@ def run(root, selftest=None):
         provider.load_from_data(STYLES)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # Kylin/UKUI can export the menu bar to the shell (appmenu-gtk), which
+        # leaves the in-window bar visible but inert — the symptom the operator
+        # reported as "菜单打开无任何反应". Keep the menus in this window.
+        try:
+            Gtk.Settings.get_default().set_property("gtk-shell-shows-menubar", False)
+        except (TypeError, AttributeError):
+            pass
         window = ObserverWindow(app, root)
         window.show_all()
         splash = make_splash()

@@ -93,6 +93,11 @@ class Handler(socketserver.StreamRequestHandler):
             elif command == "PWD":
                 self.reply('257 "{}"'.format(self.cwd))
             elif command == "CWD":
+                # Some cards answer 500/502 here even for a folder that lists
+                # perfectly; the client must not treat that as "no folder".
+                if not getattr(self.server, "supports_cwd", True):
+                    self.reply("500 command not implemented")
+                    continue
                 target = self.resolve(argument)
                 if target is not None and target.is_dir():
                     self.cwd = "/" + str(target.relative_to(self.server.root)).replace(os.sep, "/").strip("/")
@@ -148,8 +153,9 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, root, port=0):
+    def __init__(self, root, port=0, supports_cwd=True):
         self.root = Path(root).resolve()
+        self.supports_cwd = supports_cwd
         socketserver.ThreadingTCPServer.__init__(self, ("", port), Handler)
         self.thread = None
 

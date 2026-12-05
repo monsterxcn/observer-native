@@ -139,30 +139,18 @@ class FaultClient:
 
     def _listing(self, path):
         def attempt(ftp):
-            # Tell a missing folder from an empty one: both answer 550 to a
-            # listing, but only the missing one refuses CWD.
-            try:
-                original = ftp.pwd()
-            except ftplib.all_errors:
-                original = "/"
-            try:
-                ftp.cwd(path)
-            except ftplib.error_perm as exc:
-                raise FaultError("目录 {} 不存在 · {}".format(path, exc)) from exc
-            finally:
-                try:
-                    ftp.cwd(original)
-                except ftplib.all_errors:
-                    pass
+            # List first, never probe with CWD: the cards' small FTP servers
+            # answer 500/502 to CWD (or only accept absolute paths), and the
+            # 1.8.4 probe turned that into "目录不存在" for a folder that lists
+            # perfectly well. A 550 on the listing itself means the folder
+            # holds no records, which is the normal state of an empty card.
             try:
                 entries = list(ftp.mlsd(path, facts=["type"]))
                 return [(name, facts.get("type", "file")) for name, facts in entries]
             except UnicodeDecodeError:
                 raise
-            except (ftplib.error_perm, ftplib.error_proto, ftplib.error_temp, AttributeError) as exc:
-                # 550 here means the folder holds no records, not a failure.
-                if _empty_reply(exc):
-                    return []
+            except (ftplib.error_perm, ftplib.error_proto, ftplib.error_temp, AttributeError):
+                pass
             try:
                 names = ftp.nlst(path)
             except UnicodeDecodeError:

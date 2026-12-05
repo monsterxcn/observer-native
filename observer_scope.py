@@ -28,6 +28,7 @@ import struct
 import time
 
 from observer_link import ADDRESS_LIMITS, NET, read_variables, write_variables
+import observer_log
 
 ScopeConfig = namedtuple(
     "ScopeConfig",
@@ -337,7 +338,22 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
         if config.trigger_value_reg is not None and trigger_value is not None:
             setup.append((config.trigger_value_reg, int(trigger_value) & 0xFFFF))
     _write_registers(gateway, device, setup)
-    _write(gateway, device, [(config.start_reg, 1)])
+    # The 2.0 cards start the block by writing 0x9007 = 1; the 3.15 / 3.20
+    # cards never do. The 2026-12-04 capture of the original (1.5 MW, family
+    # 32) writes only length, divider and run mode, then reads the block — the
+    # SD card's startaddr 0xB807 is a leftover 2.0 address that the 3.x gateway
+    # does not acknowledge, which is what produced "网关未确认这条写命令" on
+    # every 1.5 MW / Sishui recording. Keep the start write for 16-bit cards
+    # only, exactly as the captures show.
+    if device.family == 16 and config.start_reg is not None:
+        _write(gateway, device, [(config.start_reg, 1)])
+    observer_log.info("录波启动 dev={} family={} 地址={} 长度={} 分频={} 运行={} 启动={}".format(
+        device.description, device.family,
+        ",".join("0x{:04X}".format(address) for address in channel_addresses),
+        length, divider, run_mode,
+        ("0x{:04X}=1".format(config.start_reg)
+         if device.family == 16 and config.start_reg is not None else "不写")),
+        tag="scope")
 
     # One address per sample, and the channels sit max_length apart in RAM.
     addresses = []

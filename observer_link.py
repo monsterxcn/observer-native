@@ -29,9 +29,11 @@ READ_HEADER = struct.Struct("<4H")
 READ_ENTRY = {16: struct.Struct("<HH"), 32: struct.Struct("<HI")}
 # Both sizes fit the 1472-byte UDP payload observed on the original client.
 ADDRESS_LIMITS = {16: 366, 32: 244}
-Device = namedtuple("Device", "description device_id family serial firmware")
+Device = namedtuple("Device", "description device_id family serial firmware clock",
+                    defaults=(None,))
 DiscoveredDevice = namedtuple("DiscoveredDevice",
-                              "gateway description device_id family serial firmware interface")
+                              "gateway description device_id family serial firmware interface clock",
+                              defaults=(None,))
 BroadcastInterface = namedtuple("BroadcastInterface", "index address subnet broadcast name")
 
 # Linux interface flags and IP ancillary-message type.
@@ -125,7 +127,17 @@ def parse_announcement(data, sequence, source_ip=None, local_ip=None):
         return None
     serial = fields.get(6, b"").split(b"\x00", 1)[0].decode("ascii", "replace")
     firmware = fields.get(10, b"").split(b"\x00", 1)[0].decode("ascii", "replace")
-    return Device(description, struct.unpack("<H", fields[7])[0], family, serial, firmware)
+    # Tag 9 is the gateway's own clock: three words with the same packing the
+    # 校时 command writes (minute/second, day/hour, year/month). The drive's
+    # vRTC_* variables are not maintained on the 3.x cards — the capture of
+    # 2026-12-04 read 2001-03-132 54:140:140 there while tag 9 read the real
+    # time — so this is the clock the 详细信息 page shows.
+    clock = None
+    raw_clock = fields.get(9)
+    if raw_clock is not None and len(raw_clock) == 6:
+        clock = struct.unpack("<3H", raw_clock)
+    return Device(description, struct.unpack("<H", fields[7])[0], family, serial,
+                  firmware, clock)
 
 
 def parse_read_batch(data, sequence, device, addresses):
@@ -671,6 +683,67 @@ def read_variables(gateway, description, addresses, device=None, timeout=2.0):
 def read_variable(gateway, description, address):
     values, family = read_variables(gateway, description, (address,))
     return values[address], family
+
+
+def gateway_clock(gateway, description="", device=None, timeout=0.8):
+    """The gateway's own clock, decoded from announcement tag 9.
+
+    The 详细信息 page used to read the drive's vRTC_* variables. Those are not
+    maintained on the 3.x cards: the 2026-12-04 capture reads year 2001, day
+    132, minute 140 there, which is where "2020-02-133 04:85:85" came from. The
+    announcement carries the real clock in tag 9 — the same three words 校时
+    writes and the same ones our own clock_words() produces — and a unicast
+    discovery request answers with a current copy.
+
+    Returns parse_clock()'s (minute, second, day, hour, month, year), or None
+    when the gateway did not answer within `timeout`.
+    """
+    try:
+        ip = IPv4Address(gateway)
+    except ValueError as error:
+        raise ValueError("请输入网关的 IPv4 地址。") from error
+    if ip.is_multicast or ip.is_unspecified or int(ip) == 0xFFFFFFFF:
+        raise ValueError("请输入单台网关的 IPv4 地址。")
+    interface = device.interface if device is not None else None
+    if interface is None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_probe:
+            route_probe.connect((str(ip), GATEWAY_PORT))
+            local_ip = route_probe.getsockname()[0]
+    else:
+        local_ip = str(interface.address)
+    sequence = SystemRandom().randrange(65536)
+    peer = (str(ip), GATEWAY_PORT)
+    wanted = (description or "").lower()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+        try:
+            connection.bind((local_ip, LOCAL_PORT))
+        except OSError as error:
+            if error.errno == errno.EADDRNOTAVAIL and interface is not None:
+                raise ValueError("搜索时的本机地址 {} 已不可用，请重新搜索变频器。".format(
+                    local_ip)) from error
+            raise
+        request = discovery_request(sequence, local_ip)
+        if interface is None:
+            connection.sendto(request, peer)
+        else:
+            _send_from(connection, request, peer, interface)
+
+        def match(data):
+            # Gateways answer a unicast probe with the request's sequence and
+            # also broadcast beacons with sequence 0; accept either.
+            for number in (sequence, 0):
+                found = parse_announcement(data, number, source_ip=str(ip), local_ip=local_ip)
+                if found is None:
+                    continue
+                if wanted and found.description != wanted and found.description != "gateway":
+                    continue
+                return found
+            return None
+
+        found = _receive(connection, time.monotonic() + timeout, peer, match)
+    if found is None or not found.clock:
+        return None
+    return parse_clock(found.clock)
 
 
 # ------------------------------------------------------------------ writes
