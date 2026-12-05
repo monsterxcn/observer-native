@@ -79,11 +79,7 @@ def _section(config, names):
     return None
 
 
-def _config_from_file(path, side):
-    try:
-        text = path.read_text(encoding="gb18030", errors="replace")
-    except OSError:
-        return None
+def _parse_config_text(text, side, source):
     config = configparser.ConfigParser(strict=False, interpolation=None)
     try:
         config.read_string(text)
@@ -110,24 +106,102 @@ def _config_from_file(path, side):
             run_mode_reg=_number(fields, "runmodeaddr"),
             start_reg=_number(fields, "startaddr"),
             ready_reg=_number(fields, "readyaddr"),
-            source=str(path))
+            source=source)
     except TypeError:
         return None
 
 
-def _config_from_sd(root, side):
-    """The SD-card layout, when the model folder ships one."""
-    candidates = (
+def _config_from_file(path, side):
+    try:
+        text = path.read_text(encoding="gb18030", errors="replace")
+    except OSError:
+        return None
+    return _parse_config_text(text, side, str(path))
+
+
+def _sd_candidates(root, side):
+    return (
         (Path(root) / "SD" / "config.ini", side),
         (Path(root) / "SD卡" / "新网关SD卡" / "config.ini", side),
         (Path(root) / "SD卡" / "老网关SD卡" / "{}.ini".format(side), "scope"),
         (Path(root) / "{}.ini".format(side), "scope"),
     )
-    for path, section_side in candidates:
+
+
+def _config_from_sd(root, side):
+    """The SD-card layout, when the model folder ships one."""
+    for path, section_side in _sd_candidates(root, side):
         found = _config_from_file(path, section_side if section_side != "scope" else side)
         if found is not None and found.get("analog_data") is not None:
             return found
     return None
+
+
+def _section_from_text(text, side):
+    config = configparser.ConfigParser(strict=False, interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error:
+        return None
+    return _section(config, ("{}_scope".format(side), "scope"))
+
+
+def sd_section(root, profile, side):
+    """Raw [<side>_scope] keys/values from the shipped SD config.ini.
+
+    The original 详细信息 page lists these keys by name (模拟通道个数,
+    采样长度地址, 启动地址 …), so the page must show the file's raw values,
+    not the merged ScopeConfig used by the recorder.
+    """
+    root = _model_dir(root, profile)
+    for path, _section_side in _sd_candidates(root, side):
+        try:
+            text = path.read_text(encoding="gb18030", errors="replace")
+        except OSError:
+            continue
+        fields = _section_from_text(text, side)
+        if fields:
+            return fields, str(path)
+    return None, None
+
+
+LIVE_CONFIG_PATHS = ("config.ini", "/config.ini", "disk/config.ini", "/disk/config.ini",
+                     "sd/config.ini", "/sd/config.ini")
+
+
+def live_section(gateway, side, timeout=3.0):
+    """Read [<side>_scope] from the gateway card's config.ini over FTP.
+
+    The field units do not match the shipped template (数字数据地址 0x84A0
+    against 0x4000 in the copy we ship), and the original page's labels map
+    one-for-one onto the config.ini keys, so the card is the authority. The
+    caller falls back to the shipped copy when FTP is unavailable.
+    """
+    try:
+        from observer_ftp import FaultClient, FaultError
+    except ImportError:
+        return None, None
+    client = FaultClient(gateway, timeout=timeout)
+    try:
+        for path in LIVE_CONFIG_PATHS:
+            try:
+                text = client.read_text(path)
+            except FaultError as exc:
+                observer_log.info("读取 SD 卡 {} 失败 · {}".format(path, exc), tag="info")
+                if "无法连接" in str(exc):
+                    break
+                continue
+            fields = _section_from_text(text, side)
+            if fields:
+                observer_log.info("SD 卡 config.ini 已读取 · {} [{}_scope] · {}".format(
+                    path, side, ", ".join("{}={}".format(key, value)
+                                          for key, value in sorted(fields.items()))),
+                    tag="info")
+                return fields, "ftp://{}/{}".format(gateway, path.lstrip("/"))
+            observer_log.warning("SD 卡 {} 没有 [{}_scope]".format(path, side), tag="info")
+    finally:
+        client.close()
+    return None, None
 
 
 def _model_dir(root, profile):
@@ -264,10 +338,11 @@ def decode_samples(words, family, qbit=0):
 
 
 
-def _write(gateway, device, items):
+def _write(gateway, device, items, expect_reply=True):
     if items:
         with NET:
-            write_variables(gateway, device.description, tuple(items), device=device)
+            write_variables(gateway, device.description, tuple(items), device=device,
+                            expect_reply=expect_reply)
 
 
 def _write_registers(gateway, device, items):
@@ -338,21 +413,23 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
         if config.trigger_value_reg is not None and trigger_value is not None:
             setup.append((config.trigger_value_reg, int(trigger_value) & 0xFFFF))
     _write_registers(gateway, device, setup)
-    # The 2.0 cards start the block by writing 0x9007 = 1; the 3.15 / 3.20
-    # cards never do. The 2026-12-04 capture of the original (1.5 MW, family
-    # 32) writes only length, divider and run mode, then reads the block — the
-    # SD card's startaddr 0xB807 is a leftover 2.0 address that the 3.x gateway
-    # does not acknowledge, which is what produced "网关未确认这条写命令" on
-    # every 1.5 MW / Sishui recording. Keep the start write for 16-bit cards
-    # only, exactly as the captures show.
-    if device.family == 16 and config.start_reg is not None:
-        _write(gateway, device, [(config.start_reg, 1)])
+    # The start register is real on every card: 0x9007 on the 2.0 cards and
+    # 0xB807 on the 3.15 / 3.20 cards, where the original's 详细信息 page names
+    # it 启动地址. The 3.x gateway acts on 0xB807 but does not echo the frame:
+    # waiting for the echo produced "网关未确认这条写命令", while skipping the
+    # write (1.8.5) left the recorder stopped and produced "6 秒内设备没有就绪".
+    # Send it without waiting; the ready flag below decides whether it worked.
+    start_reg = config.start_reg
+    start_write = None
+    if start_reg is not None:
+        start_write = (int(start_reg), 1)
+        _write(gateway, device, [start_write],
+               expect_reply=(device.family == 16))
     observer_log.info("录波启动 dev={} family={} 地址={} 长度={} 分频={} 运行={} 启动={}".format(
         device.description, device.family,
         ",".join("0x{:04X}".format(address) for address in channel_addresses),
         length, divider, run_mode,
-        ("0x{:04X}=1".format(config.start_reg)
-         if device.family == 16 and config.start_reg is not None else "不写")),
+        ("0x{:04X}=1（不等回显）".format(start_write[0]) if start_write else "无")),
         tag="scope")
 
     # One address per sample, and the channels sit max_length apart in RAM.

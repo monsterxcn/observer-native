@@ -6,6 +6,7 @@ were recovered from the shipped EXE.
 """
 
 from ipaddress import IPv4Address
+import cairo
 import math
 import os
 from pathlib import Path
@@ -36,13 +37,14 @@ from observer_ftp import (FaultClient, FaultError, ftp_settings, load_settings, 
 from observer_link import (NET, SYSTEM_CLOCK, SYSTEM_GATEWAY_RESET, clock_words, diagnose_network,
                            discover_devices, gateway_clock, list_discovery_interfaces,
                            parse_clock, read_variables, write_request, write_variables)
-from observer_scope import capture_block, load_config as load_scope_config  # noqa: E402
+from observer_scope import (capture_block, live_section,
+                            load_config as load_scope_config, sd_section)  # noqa: E402
 from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # noqa: E402
                            fmt_value, wave_from_fault, wave_from_scope)
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.5"
+APP_VERSION = "1.8.6"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -109,7 +111,8 @@ treeview header button:active { background-color: @canvas; box-shadow: none; }
    the bottom corners stay round instead of being squared off by the last
    treeview, scroller or footer strip. */
 .mdi-body box, .mdi-body paned, .mdi-body stack, .mdi-body viewport,
-.mdi-body scrolledwindow, .mdi-body treeview.view { background-color: transparent; }
+.mdi-body scrolledwindow, .mdi-body treeview.view, .mdi-body frame,
+.mdi-body grid { background-color: transparent; }
 .mdi-body .card, .mdi-body .pill, .mdi-body .mdi-close { background-color: @surface; }
 .mdi-body .pill { background-color: @accent-soft; }
 /* A footer label paints its own rectangle, which squared off the body's
@@ -452,9 +455,19 @@ class MdiChild(Gtk.Box):
         inner.pack_end(grip_row, False, False, 0)
         self.overlay = Gtk.Overlay()
         self.overlay.add(inner)
-        self.pack_start(self.overlay, True, True, 0)
+        # A frame with its own GdkWindow, shaped to a rounded rectangle. The
+        # top corners used to be CSS-rounded while the bottom two were two
+        # 13-pixel mask squares painted in the desktop colour; over the Kylin
+        # wallpaper those squares read as grey blocks. Shaping clips every
+        # child, so all four corners are smooth and nothing is painted over
+        # the wallpaper.
+        self.frame = Gtk.EventBox()
+        self.frame.set_visible_window(False)
+        self.frame.add(self.overlay)
+        self.pack_start(self.frame, True, True, 0)
+        self.frame.connect("realize", lambda _w: self._apply_shape())
+        self.connect("size-allocate", lambda *_args: self._apply_shape())
         self._build_edges()
-        self._build_corners()
 
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("button-press-event", self._focus)
@@ -489,58 +502,32 @@ class MdiChild(Gtk.Box):
             self.overlay.add_overlay(strip)
             strip.show()
 
-    def _build_corners(self):
-        """Round the body's bottom corners over views that paint their own canvas.
+    def _apply_shape(self):
+        """Clip the frame window to a rounded rectangle, all four corners.
 
-        A treeview, a scrolled page or a cairo scene fills its rectangle, which
-        hid the CSS radius right at the two bottom corners. These 13-pixel masks
-        paint the desktop colour outside the arc and the page inside it.
+        Shaping the child window is the only way to round the bottom corners
+        without painting masks over whatever is behind the window: every view
+        inside draws into this window, so a cairo region clips them all.
         """
-        for side in ("left", "right"):
-            mask = Gtk.DrawingArea()
-            mask.set_size_request(13, 13)
-            mask.set_halign(Gtk.Align.START if side == "left" else Gtk.Align.END)
-            mask.set_valign(Gtk.Align.END)
-            mask.set_margin_bottom(14)      # the resize-grip row below the body
-            if side == "left":
-                mask.set_margin_start(1)
-            else:
-                mask.set_margin_end(1)
-            mask.connect("draw", self._draw_corner, side)
-            self.overlay.add_overlay(mask)
-            mask.show()
-
-    @staticmethod
-    def _draw_corner(widget, context, side):
-        """Desktop colour outside the arc, body colour inside, and the hairline.
-
-        The square itself is the window's own corner: the corner outside the
-        arc is the only part that may show the desktop, everything inside it is
-        body. Stroking the arc keeps the 1 px frame continuous, which is what
-        made the earlier version look like a loose panel lying on the corner.
-        """
-        size = 13.0
+        window = self.frame.get_window() if hasattr(self, "frame") else None
+        if window is None:
+            return
+        width = self.frame.get_allocated_width()
+        height = self.frame.get_allocated_height()
+        if width <= 24 or height <= 24:
+            return
+        surface = cairo.ImageSurface(cairo.FORMAT_A1, width, height)
+        context = cairo.Context(surface)
         radius = 12.0
-        context.set_source_rgb(0.925, 0.925, 0.941)      # mdi-area
-        context.rectangle(0, 0, size, size)
-        context.fill()
-        context.set_source_rgb(1, 1, 1)
-        if side == "left":
-            context.arc(size, size - radius, radius, math.pi / 2, math.pi)
-        else:
-            context.move_to(size - radius, size - radius)
-            context.arc(size - radius, size - radius, radius, 0, math.pi / 2)
+        context.new_path()
+        context.arc(radius, radius, radius, math.pi, 1.5 * math.pi)
+        context.arc(width - radius, radius, radius, 1.5 * math.pi, 2 * math.pi)
+        context.arc(width - radius, height - radius, radius, 0, 0.5 * math.pi)
+        context.arc(radius, height - radius, radius, 0.5 * math.pi, math.pi)
         context.close_path()
         context.fill()
-        context.set_line_width(1)
-        context.set_source_rgb(0.847, 0.847, 0.878)      # mdi-body border
-        if side == "left":
-            context.arc(size, size - radius, radius - 0.5, math.pi / 2, math.pi)
-        else:
-            context.arc(size - radius, size - radius, radius - 0.5, math.pi / 2 + math.pi / 2,
-                        math.pi / 2, True)
-        context.stroke()
-        return False
+        region = Gdk.cairo_region_create_from_surface(surface)
+        window.shape_combine_region(region, 0, 0)
 
     @staticmethod
     def _set_cursor(widget, name):
@@ -1270,63 +1257,84 @@ class InfoDialog(Gtk.Dialog):
         # "2020-02-133 04:85:85" came from. The DSP version still comes from
         # the variable the .dev names.
         status = self.read_status()
+        root = getattr(parent, "root", Path("software"))
+        section, source = sd_section(root, session.profile, session.side)
+        # The original page's 24 labels map one-for-one onto the SD card's
+        # [afe_scope] / [inu_scope] keys, and the field units disagree with
+        # the shipped template (数字数据地址 0x84A0 against 0x4000), so prefer
+        # the card itself; the shipped copy remains the fallback.
+        try:
+            live, live_source = live_section(session.gateway, session.side, timeout=2.0)
+        except Exception as exc:  # never block the page on a card hiccup
+            observer_log.warning("在线读取 config.ini 失败 · {}".format(exc), tag="info")
+            live, live_source = None, None
+        if live:
+            section, source = live, live_source
+        self.section = dict(section or {})
+        self.section_source = source or "未找到 config.ini"
+        observer_log.info("详细信息 {} · config.ini 来源 {} · 原始 {}".format(
+            session.description, self.section_source,
+            ", ".join("{}={}".format(key, value)
+                      for key, value in sorted(self.section.items()))), tag="info")
+
         labels = {}
         top = Gtk.Grid(column_spacing=14, row_spacing=14)
         top.set_column_homogeneous(True)
         top.set_valign(Gtk.Align.START)
         top.attach(info_rows("设备信息", (
             ("设备名称", session.description),
-            ("序列号", device.serial or "—"),
+            ("设备说明", session.profile.label),
             ("网关版本", device.firmware or "—"),
-            ("DSP 版本", status["version"] or "—"),
+            ("DSP版本", status["version"] or "—"),
             ("设备时钟", status["clock"] or "读取中…"),
         ), labels), 0, 0, 1, 1)
         top.attach(info_rows("定义信息", (
-            ("机 型", session.profile.label),
-            ("版本", session.profile.release),
-            ("ID 号", str(device.device_id)),
             ("引用文件", session.path.name),
-            ("参数 / 变量", "{} / {}".format(len(session.definition.parameters),
-                                          len(session.definition.variables))),
-        )), 1, 0, 1, 1)
+            ("ID号", str(device.device_id)),
+            ("参数个数", str(len(session.definition.parameters))),
+            ("变量个数", str(len(session.definition.variables))),
+        ), labels), 1, 0, 1, 1)
         page.add(top)
         self.set_default_size(980, 640)
-        root = getattr(parent, "root", Path("software"))
-        try:
-            config = load_scope_config(profile_dir(root, session.profile),
-                                       session.profile, session.side)
-        except (OSError, ValueError):
-            config = None
-        if config is not None:
-            # Three equal cards on the second row: the digital channels and the
-            # sampling addresses were sharing one card and the long address
-            # lists squeezed both.
-            bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
-            bottom.set_column_homogeneous(True)
-            bottom.set_valign(Gtk.Align.START)
-            bottom.attach(info_rows("模拟信号", (
-                ("通道个数", "{} 个".format(config.analog_count)),
-                ("通道地址", self.span_text(config.analog_regs, config.analog_count)),
-                ("数据块起点", self.hexa(config.analog_data)),
-            )), 0, 0, 1, 1)
-            bottom.attach(info_rows("数字信号", (
-                ("通道个数", "{} 个".format(config.digital_count)),
-                ("通道地址", self.span_text(config.digital_regs, config.digital_count)),
-                ("比特地址", self.span_text(config.bit_regs, config.digital_count)),
-                ("数据块起点", self.hexa(config.digital_data)),
-            )), 1, 0, 1, 1)
-            bottom.attach(info_rows("采样地址", (
-                ("长度寄存器", self.hexa(config.length_reg)),
-                ("分频寄存器", self.hexa(config.divider_reg)),
-                ("运行 / 启动", "{} / {}".format(self.hexa(config.run_mode_reg),
-                                              self.hexa(config.start_reg))),
-                ("就绪寄存器", self.hexa(config.ready_reg)),
-                ("触发通道 / 位置", "{} / {}".format(self.hexa(config.trigger_channel_reg),
-                                                 self.hexa(config.trigger_position_reg))),
-            )), 2, 0, 1, 1)
-            page.add(bottom)
-        page.note("机型在「其它 → 设置…」中切换；设备时钟取自网关公告报文，每秒刷新。")
-        self.version_label = labels.get("DSP 版本")
+
+        analog_rows = [
+            ("模拟通道个数", self._section_count(self.section, "achlcount")),
+            ("模拟通道地址", self._section_span(self.section, "achlbaseaddr", "achlcount")),
+            ("模拟数据地址", self._section_hex(self.section, "adatabaseaddr")),
+        ]
+        for key in sorted(self.section, key=self._data_order):
+            if key.startswith("adatabaseaddr") and key != "adatabaseaddr":
+                analog_rows.append((self._data_label(key),
+                                    self._section_hex(self.section, key)))
+        bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
+        bottom.set_column_homogeneous(True)
+        bottom.set_valign(Gtk.Align.START)
+        bottom.attach(info_rows("模拟信号", tuple(analog_rows), labels), 0, 0, 1, 1)
+        bottom.attach(info_rows("数字信号", (
+            ("数字通道个数", self._section_count(self.section, "dchlcount")),
+            ("数字通道地址", self._section_span(self.section, "dchlbaseaddr", "dchlcount")),
+            ("数字比特地址", self._section_span(self.section, "dbitbaseaddr", "dchlcount")),
+            ("数字数据地址", self._section_hex(self.section, "ddatabaseaddr")),
+        ), labels), 1, 0, 1, 1)
+        bottom.attach(info_rows("采样地址", (
+            ("采样长度地址", self._section_hex(self.section, "samplelenaddr")),
+            ("采样分频地址", self._section_hex(self.section, "sampledivaddr")),
+            ("触发通道地址", self._section_hex(self.section, "trigidxaddr")),
+            ("触发位置地址", self._section_hex(self.section, "trigposaddr")),
+            ("触发值地址", self._section_hex(self.section, "trigvaladdr", "0x0000")),
+            ("运行模式地址", self._section_hex(self.section, "runmodeaddr")),
+            ("启动地址", self._section_hex(self.section, "startaddr")),
+            ("就绪地址", self._section_hex(self.section, "readyaddr")),
+        ), labels), 2, 0, 1, 1)
+        page.add(bottom)
+        self.field_labels = labels
+        for name, label in labels.items():
+            observer_log.info("详细信息 {} · {} = {}".format(
+                session.description, name, label.get_text()), tag="info")
+        page.note("地址取自网关 SD 卡 config.ini 的 [{}_scope]（来源：{}）；"
+                  "在线读取失败时用随包副本。设备时钟取自网关公告报文。"
+                  .format(session.side, self.section_source))
+        self.version_label = labels.get("DSP版本")
         self.clock_label = labels.get("设备时钟")
         self.connect("destroy", self._stop_refresh)
         self.show_all()
@@ -1400,7 +1408,10 @@ class InfoDialog(Gtk.Dialog):
             return "—"
         raw = (payload or {}).get(item["address"])
         value = decode_value(raw, item, self.session.family) if raw is not None else None
-        return "{:.0f}".format(value) if value else "—"
+        observer_log.info("DSP 版本 {} · {} 原始 {} → {}".format(
+            self.session.description, item.get("name"),
+            item["address"], value), tag="info")
+        return self.format_version(value) if value is not None else "—"
 
     def read_status(self):
         """Clock and version for the first paint (fresh, not from the poll)."""
@@ -1439,6 +1450,73 @@ class InfoDialog(Gtk.Dialog):
         if count == 1:
             return cls.hexa(base)
         return "{}–{}".format(cls.hexa(base), cls.hexa(base + count - 1))
+
+    # -- raw config.ini section -----------------------------------------
+    @staticmethod
+    def _section_raw(section, key):
+        value = (section or {}).get(key)
+        return None if value is None else str(value).strip()
+
+    @classmethod
+    def _section_int(cls, section, key):
+        value = cls._section_raw(section, key)
+        if not value:
+            return None
+        try:
+            return int(value, 0)
+        except ValueError:
+            try:
+                return int(float(value))
+            except ValueError:
+                return None
+
+    @classmethod
+    def _section_hex(cls, section, key, missing="—"):
+        if cls._section_raw(section, key) is None:
+            return missing
+        value = cls._section_int(section, key)
+        return cls.hexa(value) if value is not None else missing
+
+    @classmethod
+    def _section_count(cls, section, key):
+        value = cls._section_int(section, key)
+        return "{} 个".format(value or 0)
+
+    @classmethod
+    def _section_span(cls, section, base_key, count_key):
+        base = cls._section_int(section, base_key)
+        if base is None:
+            return "—"
+        count = cls._section_int(section, count_key) or 0
+        if count > 1:
+            return "{}–{}".format(cls.hexa(base), cls.hexa(base + count - 1))
+        return cls.hexa(base)
+
+    @staticmethod
+    def _data_order(key):
+        digits = "".join(character for character in key if character.isdigit())
+        return (0, int(digits)) if digits else (1, key)
+
+    @staticmethod
+    def _data_label(key):
+        digits = "".join(character for character in key if character.isdigit())
+        return "模拟数据地址{}".format(digits) if digits else "模拟数据地址"
+
+    @staticmethod
+    def format_version(value):
+        """The DSP software version the way ver2str.dll renders it.
+
+        The original hands the version words to ver2str.dll, whose format
+        strings are %d, %d.%d, %d.%d.%d and %d.%d.%d.%d. The .dev exposes one
+        word (27 on the Sishui 3.20 card), so the version is 2.7; printing the
+        bare 27 is what the field reported as wrong.
+        """
+        if value is None:
+            return "—"
+        number = int(round(value))
+        if 10 <= number < 100:
+            return "{}.{}".format(number // 10, number % 10)
+        return str(number)
 
 
 class TextDialog(Gtk.Dialog):
@@ -2122,6 +2200,12 @@ class DebugWindow(MdiChild):
             entry.get_style_context().add_class("value")
             entry.get_style_context().add_class("compact")
             entry.set_tooltip_text("输入{}后点“下发”".format(label))
+            # Track real typing separately from our own set_text(): the old
+            # has_focus() test froze the box whenever it held the keyboard
+            # focus, which is exactly what happens when the window opens.
+            entry._typed_at = 0.0
+            entry._setting_text = False
+            entry.connect("changed", self._entry_typed)
             suffix = Gtk.Label(label=unit, xalign=0)
             suffix.get_style_context().add_class("hint")
             suffix.set_size_request(30, -1)
@@ -2133,9 +2217,6 @@ class DebugWindow(MdiChild):
             send.set_valign(Gtk.Align.CENTER)
             send.connect("clicked", lambda _b, it=item, e=entry: self.send_entry(it, e))
             entry.connect("activate", lambda _e, it=item, en=entry: self.send_entry(it, en))
-            entry.connect("insert-text", lambda widget, *_: setattr(widget, "typed", True))
-            entry.connect("focus-out-event",
-                          lambda widget, _e: (setattr(widget, "typed", False), self.update_side_values(), False)[-1])
             grid.attach(name, 0, row, 1, 1)
             grid.attach(entry, 1, row, 1, 1)
             grid.attach(suffix, 2, row, 1, 1)
@@ -2226,7 +2307,6 @@ class DebugWindow(MdiChild):
         device, address = self.resolve_command(item)
         if address is None:
             return
-        entry.typed = False
         self.dispatch_command(device, address, self.button_text(item), value & 0xFFFF)
 
     def send_mode(self, item):
@@ -2252,16 +2332,29 @@ class DebugWindow(MdiChild):
             if pair is None:
                 continue
             entry, _item = pair
-            # Only a value the operator is typing may stay put; merely having
-            # the focus (the first entry takes it when the window opens) must
-            # not freeze the reading, which is what kept 功率控制 at the values
-            # read when the window was created.
-            if getattr(entry, "typed", False):
-                continue
             value, _unit, _item = self.diagram.value(kind, names, keywords)
             text = "" if value is None else self.diagram.brief(value)
+            # Never freeze on focus alone: the first focusable widget gets the
+            # focus when the window opens, and the old has_focus() test then
+            # kept the box at the value read at that instant forever. Only a
+            # value the operator typed within the last few seconds is kept.
+            if getattr(entry, "_setting_text", False):
+                continue
+            typed_at = getattr(entry, "_typed_at", 0.0)
+            if entry.has_focus() and time.monotonic() - typed_at < 3.0:
+                continue
             if entry.get_text() != text:
-                entry.set_text(text)
+                entry._setting_text = True
+                try:
+                    entry.set_text(text)
+                finally:
+                    entry._setting_text = False
+
+    def _entry_typed(self, entry):
+        """Remember when the operator last edited a given-value box."""
+        if getattr(entry, "_setting_text", False):
+            return
+        entry._typed_at = time.monotonic()
         buttons = getattr(self, "mode_buttons", None)
         if buttons:
             value, _unit, _item = self.diagram.value("inu", ["ParTQControlMode"], ("控制", "方式"))
@@ -3781,6 +3874,30 @@ class ChannelPickerDialog(Gtk.Dialog):
         head.pack_end(self.only_selected, False, False, 0)
         box.pack_start(head, False, False, 0)
 
+        # The device has a fixed number of channel registers, so tell the
+        # operator the limit here as well as when recording starts: picking
+        # eight channels and silently losing two was the confusing part.
+        limits = []
+        root = getattr(parent, "root", Path("software"))
+        for session in sessions:
+            try:
+                config = load_scope_config(profile_dir(root, session.profile),
+                                           session.profile, session.side)
+            except (OSError, ValueError, AttributeError):
+                config = None
+            if config is not None and config.analog_count:
+                limit = "{} {} 个".format(self.SIDE_LABEL.get(session.side, session.side),
+                                          config.analog_count)
+                if limit not in limits:
+                    limits.append(limit)
+        if limits:
+            limit_hint = Gtk.Label(
+                label="设备上限：{}。开始录波时，超出上限的通道只保留前 N 个，其余自动忽略。"
+                      .format("、".join(limits)), xalign=0)
+            limit_hint.set_line_wrap(True)
+            limit_hint.get_style_context().add_class("hint")
+            box.pack_start(limit_hint, False, False, 0)
+
         self.search = Gtk.Entry()
         self.search.set_placeholder_text("按名称、说明或地址筛选…")
         self.search.connect("changed", lambda _e: self.fill())
@@ -4011,7 +4128,10 @@ class ScopeWindow(WaveViewer):
         # they cannot be hit by mistake mid-capture.
         bar.pack_end(self._sample_button(), False, False, 0)
         add = Gtk.Button(label="编辑通道…")
-        add.set_tooltip_text("勾选或取消要录波的通道")
+        config = self.current_config()
+        limit = config.analog_count if config and config.analog_count else 6
+        hint = "勾选或取消要录波的通道；这台设备最多录 {} 个模拟通道，超出部分自动忽略".format(limit)
+        add.set_tooltip_text(hint)
         add.connect("clicked", lambda _b: self.pick_channels())
         bar.pack_end(add, False, False, 0)
         self.refresh_recording_ui()

@@ -15,6 +15,7 @@ where the trailing hexadecimal value is the fault code.
 from collections import namedtuple
 from datetime import datetime
 import ftplib
+import io
 import json
 import os
 from pathlib import Path
@@ -189,6 +190,25 @@ class FaultClient:
             records.sort(key=lambda item: item.when, reverse=True)
             return records
         raise FaultError(errors[-1] if errors else "没有找到 {} 故障目录".format(side))
+
+    def read_text(self, path):
+        """Read one small text file (config.ini) from the card into memory."""
+        def attempt(ftp):
+            buffer = io.BytesIO()
+            ftp.retrbinary("RETR " + path, buffer.write)
+            return buffer.getvalue()
+        try:
+            raw = self._with_encoding(attempt)
+        except FaultError:
+            raise
+        except ftplib.all_errors as exc:
+            raise FaultError("读取 {} 失败 · {}".format(path, exc)) from exc
+        for encoding in ("gb18030", "utf-8", "latin-1"):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("latin-1", "replace")
 
     def download(self, record, folder):
         """Fetch one record into folder (records are a few hundred kB)."""

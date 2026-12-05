@@ -836,8 +836,15 @@ def parse_clock(words):
     return minute, second, day, hour, month, year
 
 
-def write_variables(gateway, description, items, device=None, timeout=2.0):
-    """Send one write frame to a converter and confirm the gateway echoed it."""
+def write_variables(gateway, description, items, device=None, timeout=2.0,
+                    expect_reply=True):
+    """Send one write frame to a converter.
+
+    Most registers are confirmed by the gateway echoing the frame. A few (the
+    scope start register 0xB807 on the 3.x cards) are acted on without an echo,
+    so ``expect_reply=False`` sends the frame and returns at once; the caller
+    then watches the ready flag instead.
+    """
     try:
         ip = IPv4Address(gateway)
     except ValueError as error:
@@ -881,6 +888,8 @@ def write_variables(gateway, description, items, device=None, timeout=2.0):
             connection.sendto(request, peer)
         else:
             _send_from(connection, request, peer, interface)
+        if not expect_reply:
+            return request, None, device
         reply = _receive(connection, time.monotonic() + timeout, peer,
                          lambda data: data if parse_write_reply(data, sequence, device, items) else None)
         if reply is None:
