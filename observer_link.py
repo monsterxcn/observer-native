@@ -29,11 +29,12 @@ READ_HEADER = struct.Struct("<4H")
 READ_ENTRY = {16: struct.Struct("<HH"), 32: struct.Struct("<HI")}
 # Both sizes fit the 1472-byte UDP payload observed on the original client.
 ADDRESS_LIMITS = {16: 366, 32: 244}
-Device = namedtuple("Device", "description device_id family serial firmware clock",
-                    defaults=(None,))
+Device = namedtuple("Device", "description device_id family serial firmware clock scope dsp",
+                    defaults=(None, None, None))
 DiscoveredDevice = namedtuple("DiscoveredDevice",
-                              "gateway description device_id family serial firmware interface clock",
-                              defaults=(None,))
+                              "gateway description device_id family serial firmware "
+                              "interface clock scope dsp",
+                              defaults=(None, None, None))
 BroadcastInterface = namedtuple("BroadcastInterface", "index address subnet broadcast name")
 
 # Linux interface flags and IP ancillary-message type.
@@ -101,6 +102,57 @@ def _announcement_fields(data, sequence):
     return fields, None
 
 
+def _word(fields, tag):
+    raw = fields.get(tag)
+    if raw is None or len(raw) < 2:
+        return None
+    return struct.unpack_from("<H", raw)[0]
+
+
+def _words(fields, tag):
+    raw = fields.get(tag) or b""
+    if len(raw) < 2:
+        return ()
+    return struct.unpack("<{}H".format(len(raw) // 2), raw)
+
+
+def announced_scope(fields):
+    """The recorder layout the gateway puts in its own announcement.
+
+    Tags 256-270 carried the same values the original 详细信息 page prints,
+    and they are per card: one unit announced 数字数据地址 0x78E0 where the
+    shipped template says 0x4000, and 启动地址 is 0x9007 on the 2.0 cards but
+    0xB807 on the 3.15 / 3.20 cards. Reading the layout from here is what the
+    original does; no file on disk can be right for every unit.
+
+    The keys are spelled like the card's config.ini, because the 详细信息
+    page shows them under those names.
+    """
+    count = _word(fields, 256)
+    if count is None:
+        return None
+    analog_regs = _words(fields, 258)
+    analog_data = _words(fields, 261)
+    layout = {
+        "Achlcount": count,
+        "Dchlcount": _word(fields, 257) or 0,
+        "Achlbaseaddr": analog_regs,
+        "Dchlbaseaddr": _words(fields, 259),
+        "Dbitbaseaddr": _words(fields, 260),
+        "Adatabaseaddr": analog_data,
+        "Ddatabaseaddr": _word(fields, 262),
+        "samplelenaddr": _word(fields, 263),
+        "sampledivaddr": _word(fields, 264),
+        "trigidxaddr": _word(fields, 265),
+        "trigposaddr": _word(fields, 266),
+        "trigvaladdr": _word(fields, 267),
+        "runmodeaddr": _word(fields, 268),
+        "startaddr": _word(fields, 269),
+        "readyaddr": _word(fields, 270),
+    }
+    return layout
+
+
 def parse_announcement(data, sequence, source_ip=None, local_ip=None):
     fields, error = _announcement_fields(data, sequence)
     if fields is None:
@@ -136,8 +188,14 @@ def parse_announcement(data, sequence, source_ip=None, local_ip=None):
     raw_clock = fields.get(9)
     if raw_clock is not None and len(raw_clock) == 6:
         clock = struct.unpack("<3H", raw_clock)
+    # Tag 512 is the one announcement word the 详细信息 page needs that tags
+    # 256-270 do not carry: 0 on every unit captured so far (afe_v2.0,
+    # afe_v3.15, inu_v2.0, inu_v3.15), which is exactly what the original
+    # printed in DSP版本 while the .dev's SymSoftVer held 57 / 408. The
+    # original therefore does not read SymSoftVer for that box.
+    dsp = _word(fields, 512)
     return Device(description, struct.unpack("<H", fields[7])[0], family, serial,
-                  firmware, clock)
+                  firmware, clock, announced_scope(fields), dsp)
 
 
 def parse_read_batch(data, sequence, device, addresses):
@@ -386,7 +444,8 @@ def discover_devices(timeout=3.0, description=None, interface=None, trace=None, 
                 if key not in devices:
                     devices[key] = DiscoveredDevice(str(host), device.description, device.device_id,
                                                     device.family, device.serial, device.firmware,
-                                                    reply_interface)
+                                                    reply_interface, device.clock,
+                                                    device.scope, device.dsp)
                     if trace is not None:
                         trace("发现 {} {}，使用 {} 的本机地址 {}。".format(
                             host, device.description, reply_interface.name, reply_interface.address))
@@ -565,7 +624,8 @@ def diagnose_network(target=None, timeout=2.5):
             if key not in devices:
                 devices[key] = DiscoveredDevice(source[0], device.description, device.device_id,
                                                 device.family, device.serial, device.firmware,
-                                                pending.get(reply_sequence))
+                                                pending.get(reply_sequence), device.clock,
+                                                device.scope, device.dsp)
                 emit("  识别为 {} {}".format(source[0], device.description))
             else:
                 emit("  与前面的回复重复。")

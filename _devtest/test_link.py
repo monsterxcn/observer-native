@@ -16,7 +16,7 @@ from ipaddress import IPv4Address, IPv4Network
 
 def announcement(sequence, description="afe_v3.15", device_id=3, family=32,
                  address="10.9.0.5", serial="S1", firmware="V1", with_address=True,
-                 clock=None, extra=b""):
+                 clock=None, extra=b"", scope_tags=b""):
     """Build a gateway discovery reply exactly as captured from the field."""
     tags = struct.pack("<HH", 2, 0)
     if with_address:
@@ -30,6 +30,7 @@ def announcement(sequence, description="afe_v3.15", device_id=3, family=32,
     if clock is not None:
         tags += struct.pack("<HH", 9, 6) + struct.pack("<3H", *clock)
     tags += struct.pack("<HH", 10, len(firmware) + 1) + firmware.encode("ascii") + b"\x00"
+    tags += scope_tags
     return struct.pack("<HH", sequence, len(tags)) + tags + extra
 
 
@@ -152,6 +153,47 @@ class FieldTests(unittest.TestCase):
         found = link.parse_announcement(announcement(0), 0, source_ip="10.9.0.5")
         self.assertIsNotNone(found)
         self.assertIsNone(found.clock)
+
+    def test_announcement_carries_the_scope_layout(self):
+        # Tags 256-270 and 512 as captured from an afe_v3.15 gateway. These are
+        # the exact values the original 详细信息 page prints, including the
+        # 0xB807 start register the 3.x cards act on but do not echo.
+        def tag(number, payload):
+            return struct.pack("<HH", number, len(payload)) + payload
+
+        def words(*values):
+            return struct.pack("<{}H".format(len(values)), *values)
+
+        extra = b"".join((
+            tag(256, words(6)),
+            tag(257, words(0)),
+            tag(258, words(0x108C, 0x108D, 0x108E, 0x108F, 0x1090, 0x1091)),
+            tag(259, b""),
+            tag(260, b""),
+            tag(261, words(0x2000, 0x2400, 0x2800, 0x2C00, 0x3000, 0x3400)),
+            tag(262, words(0x4000)),
+            tag(263, words(0x10A1)),
+            tag(264, words(0x10A3)),
+            tag(265, words(0x108C)),
+            tag(266, words(0x10A2)),
+            tag(267, words(0)),
+            tag(268, words(0x10A5)),
+            tag(269, words(0xB807)),
+            tag(270, words(0x1803)),
+            tag(512, words(0)),
+        ))
+        found = link.parse_announcement(announcement(0, scope_tags=extra), 0,
+                                        source_ip="10.9.0.5")
+        self.assertIsNotNone(found)
+        layout = found.scope
+        self.assertEqual(layout["Achlcount"], 6)
+        self.assertEqual(layout["Dchlcount"], 0)
+        self.assertEqual(layout["Achlbaseaddr"][0], 0x108C)
+        self.assertEqual(layout["Adatabaseaddr"],
+                         (0x2000, 0x2400, 0x2800, 0x2C00, 0x3000, 0x3400))
+        self.assertEqual(layout["startaddr"], 0xB807)
+        self.assertEqual(layout["readyaddr"], 0x1803)
+        self.assertEqual(found.dsp, 0)
 
 
 class TargetTests(unittest.TestCase):

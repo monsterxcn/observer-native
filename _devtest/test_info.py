@@ -76,14 +76,17 @@ class InfoPageTest(unittest.TestCase):
             # The original's own keys, recovered from Observer(full).exe.
             for name in ("设备名称", "设备说明", "网关版本", "DSP版本", "设备时钟",
                          "引用文件", "ID号", "参数个数", "变量个数",
-                         "模拟通道个数", "模拟通道地址", "模拟数据地址",
-                         "数字通道个数", "数字通道地址", "数字比特地址", "数字数据地址",
+                         "模拟通道个数", "模拟通道地址0", "模拟通道地址5",
+                         "模拟数据地址0", "模拟数据地址5",
+                         "数字通道个数", "数字数据地址",
                          "采样长度地址", "采样分频地址", "触发通道地址", "触发位置地址",
                          "触发值地址", "运行模式地址", "启动地址", "就绪地址"):
                 self.assertIn(name, labels, name)
-            # Invented labels from the previous layout must be gone.
+            # Invented labels from the previous layout must be gone, and so must
+            # the summed rows: the original lists one row per channel.
             for name in ("机 型", "版本", "序列号", "参数 / 变量", "数据块起点",
-                         "长度寄存器", "分频寄存器", "触发通道 / 位置"):
+                         "长度寄存器", "分频寄存器", "触发通道 / 位置",
+                         "模拟通道地址", "模拟数据地址", "数字通道地址", "数字比特地址"):
                 self.assertNotIn(name, labels, name)
         finally:
             self.tearDown_window(window)
@@ -129,9 +132,11 @@ class InfoPageTest(unittest.TestCase):
 
 
 class VersionFormatTest(unittest.TestCase):
-    def test_the_version_is_a_major_minor_pair(self):
-        self.assertEqual(observer_ui.InfoDialog.format_version(27), "2.7")
-        self.assertEqual(observer_ui.InfoDialog.format_version(14), "1.4")
+    def test_the_version_is_the_announcement_word(self):
+        # The original printed 0 on every captured unit while SymSoftVer held
+        # 57 / 408, so the word from announcement tag 512 is shown as it is.
+        self.assertEqual(observer_ui.InfoDialog.format_version(0), "0")
+        self.assertEqual(observer_ui.InfoDialog.format_version(27), "27")
         self.assertEqual(observer_ui.InfoDialog.format_version(None), "—")
 
 

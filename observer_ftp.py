@@ -27,11 +27,15 @@ FaultRecord = namedtuple("FaultRecord", "side name prefix when code path")
 _NAME = re.compile(
     r"^(?P<prefix>.*?)\s*(?P<date>\d{4}-\d{2}-\d{2})\s+"
     r"(?P<h>\d{1,2})[#:](?P<m>\d{2})[#:](?P<s>\d{2})\s+"
-    r"(?P<code>0x[0-9a-fA-F]{1,8})(?P<ext>\.[A-Za-z0-9]+)?$"
+    r"0[xX](?P<code>[0-9a-fA-F]{1,8})(?P<ext>\.[A-Za-z0-9]+)?$"
 )
 
 SIDES = ("afe", "inu")
-FAULT_DIRS = ("{side}/fault", "/{side}/fault")
+# The new gateways (Observer15/20) mount the share at the card root, so their
+# folders are disk/<side>/fault (config.ini: fault=/disk/afe/fault); the older
+# gateways expose <side>/fault directly. Try both, never one.
+FAULT_DIRS = ("disk/{side}/fault", "/disk/{side}/fault",
+              "{side}/fault", "/{side}/fault")
 
 
 def parse_record_name(side, name, path=None):
@@ -170,7 +174,16 @@ class FaultClient:
             raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
 
     def list_faults(self, side):
-        """Records in <side>/fault, newest first."""
+        """Records in the side's fault folder, newest first.
+
+        The share root differs between gateway generations: Observer15/20
+        mount the card root (fault=/disk/afe/fault), the older ones expose
+        <side>/fault. Both answer 550 for a path they do not have, and also
+        for a folder that holds no records, so a 550 cannot decide which one
+        is right — every candidate is tried and the first that actually lists
+        records is used. Reporting the first 550 as "目录为空" is what made an
+        Observer15/20 record list look empty while it sat one level up.
+        """
         errors = []
         for template in FAULT_DIRS:
             path = template.format(side=side)
@@ -187,9 +200,12 @@ class FaultClient:
                                            "/{}/{}".format(path.strip("/"), name))
                 if record is not None:
                     records.append(record)
-            records.sort(key=lambda item: item.when, reverse=True)
-            return records
-        raise FaultError(errors[-1] if errors else "没有找到 {} 故障目录".format(side))
+            if records:
+                records.sort(key=lambda item: item.when, reverse=True)
+                return records
+        if errors:
+            raise FaultError(errors[-1])
+        return []
 
     def read_text(self, path):
         """Read one small text file (config.ini) from the card into memory."""

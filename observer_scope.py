@@ -34,7 +34,9 @@ ScopeConfig = namedtuple(
     "ScopeConfig",
     "max_length analog_count digital_count analog_regs digital_regs bit_regs "
     "analog_data digital_data length_reg divider_reg trigger_channel_reg "
-    "trigger_position_reg trigger_value_reg run_mode_reg start_reg ready_reg source")
+    "trigger_position_reg trigger_value_reg run_mode_reg start_reg ready_reg source "
+    "analog_regs_list analog_data_list",
+    defaults=((), ()))
 
 
 # The 2.0 MW cards built before the SD-card configuration existed. The channel,
@@ -165,8 +167,42 @@ def sd_section(root, profile, side):
     return None, None
 
 
-LIVE_CONFIG_PATHS = ("config.ini", "/config.ini", "disk/config.ini", "/disk/config.ini",
+LIVE_CONFIG_PATHS = ("config/config.ini", "/config/config.ini",
+                     "config.ini", "/config.ini",
+                     "disk/config.ini", "/disk/config.ini",
                      "sd/config.ini", "/sd/config.ini")
+
+# Keys that hold a count rather than an address.
+_COUNT_KEYS = ("achlcount", "dchlcount", "maxsamplelen")
+
+
+def announced_section(device):
+    """The announced layout with the card's config.ini key names.
+
+    The original 详细信息 page prints these keys one for one, with an index
+    after 模拟通道地址 / 模拟数据地址 / 数字通道地址 / 数字比特地址, so the
+    page can show the same thing without reading a file. Values stay strings
+    so the page's hex/decimal formatting matches the config.ini path.
+    """
+    layout = getattr(device, "scope", None)
+    if not layout:
+        return None
+    result = {}
+    for key, value in layout.items():
+        name = key.lower()
+        if isinstance(value, tuple):
+            for index, item in enumerate(value):
+                if item is not None:
+                    result["{}{}".format(name, index)] = "0x{:04X}".format(int(item))
+            if value and value[0] is not None:
+                result[name] = "0x{:04X}".format(int(value[0]))
+        elif value is None:
+            continue
+        elif name in _COUNT_KEYS:
+            result[name] = str(int(value))
+        else:
+            result[name] = "0x{:04X}".format(int(value))
+    return result
 
 
 def live_section(gateway, side, timeout=3.0):
@@ -259,7 +295,48 @@ def _config_from_dev(root, profile, side):
     return fields
 
 
-def load_config(root, profile, side):
+def _first(sequence):
+    return int(sequence[0]) if sequence else None
+
+
+def _config_from_announcement(layout):
+    """ScopeConfig fields from the gateway's own announcement (tags 256-270).
+
+    These are the values the original prints in 详细信息, and they are what the
+    card actually runs with: 启动地址 0x9007 on the 2.0 cards, 0xB807 on the
+    3.15 / 3.20 cards, and a per-unit 数字数据地址. The .dev and the shipped
+    config.ini can only be templates, so the announcement wins.
+    """
+    if not layout:
+        return None
+    analog_regs = tuple(layout.get("Achlbaseaddr") or ())
+    analog_data = tuple(layout.get("Adatabaseaddr") or ())
+    digital_regs = tuple(layout.get("Dchlbaseaddr") or ())
+    bit_regs = tuple(layout.get("Dbitbaseaddr") or ())
+    fields = dict(
+        analog_count=int(layout.get("Achlcount") or 0),
+        digital_count=int(layout.get("Dchlcount") or 0),
+        analog_regs=_first(analog_regs),
+        digital_regs=_first(digital_regs),
+        bit_regs=_first(bit_regs),
+        analog_data=_first(analog_data),
+        digital_data=layout.get("Ddatabaseaddr"),
+        length_reg=layout.get("samplelenaddr"),
+        divider_reg=layout.get("sampledivaddr"),
+        trigger_channel_reg=layout.get("trigidxaddr"),
+        trigger_position_reg=layout.get("trigposaddr"),
+        trigger_value_reg=layout.get("trigvaladdr"),
+        run_mode_reg=layout.get("runmodeaddr"),
+        start_reg=layout.get("startaddr"),
+        ready_reg=layout.get("readyaddr"),
+        analog_regs_list=analog_regs,
+        analog_data_list=analog_data,
+        source="设备公告",
+    )
+    return fields
+
+
+def load_config(root, profile, side, device=None):
     """The scope layout of one model's side: .dev first, SD card, then default.
 
     ``root`` may be the models root or an already-resolved model folder.
@@ -277,6 +354,15 @@ def load_config(root, profile, side):
         # for the registers and the channel counts alike; the SD card only
         # supplied the RAM window and the counts when no .dev exists.
         for key, value in dev.items():
+            if value is not None:
+                fields[key] = value
+    # Last, the layout the card announced itself. This is the only source that
+    # knows the unit's own 启动地址 (0x9007 on the 2.0 cards, 0xB807 on the
+    # 3.15 / 3.20 cards) and its real 数字数据地址, and it is what the original
+    # uses: the values match its 详细信息 page field for field.
+    live = _config_from_announcement(getattr(device, "scope", None))
+    if live:
+        for key, value in live.items():
             if value is not None:
                 fields[key] = value
     # No v2.0 / 3.15 / 3.20 definition carries a trigger-value register. The
@@ -394,7 +480,13 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
 
     setup = []
     for index, address in enumerate(channel_addresses):
-        setup.append((config.analog_regs + index, int(address) & 0xFFFF))
+        # The announcement lists one register per channel; fall back to the
+        # contiguous block only when the layout came from a file.
+        if index < len(config.analog_regs_list):
+            register = config.analog_regs_list[index]
+        else:
+            register = config.analog_regs + index
+        setup.append((register, int(address) & 0xFFFF))
     setup.append((config.length_reg, length))
     setup.append((config.divider_reg, divider))
     if config.run_mode_reg is not None:
@@ -435,7 +527,10 @@ def capture_block(gateway, device, config, channel_addresses, length, divider,
     # One address per sample, and the channels sit max_length apart in RAM.
     addresses = []
     for index in range(len(channel_addresses)):
-        base = config.analog_data + index * config.max_length
+        if index < len(config.analog_data_list):
+            base = config.analog_data_list[index]
+        else:
+            base = config.analog_data + index * config.max_length
         addresses.extend(range(base, base + length))
 
     # The 3.15 / 3.20 cards do not always raise ScopeReadyFlag for an untriggered

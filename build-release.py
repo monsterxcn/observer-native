@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "software"
 if not SOURCE.is_dir():
     SOURCE = ROOT.parent / "龙源变频器Observer"
-VERSION = "1.8.6"
+VERSION = "1.8.7"
 # Every top-level module except the build scripts themselves. Listing them by
 # hand is how 1.8.0/1.8.1 shipped without observer_scope.py and died at import.
 MODULES = sorted(path.name for path in ROOT.glob("*.py")
@@ -101,6 +101,17 @@ def build():
             for side in ("afe", "inu"):
                 device = Path("devices") / "{}_v{}.dev".format(side, profile.revision)
                 install(source / device, target / device)
+            # The SD-card configuration is the fallback the scope and the
+            # 详细信息 page use when a gateway does not announce its layout.
+            # Leaving it out of the package is why 1.8.6 shipped every model
+            # without one and fell back to the 2.0 defaults (start 0x9007).
+            for folder in ("SD", "SD卡"):
+                root = source / folder
+                if not root.is_dir():
+                    continue
+                for path in sorted(root.rglob("*")):
+                    if path.is_file():
+                        install(path, target / folder / path.relative_to(root))
             for file in sorted((source / "debug").iterdir()):
                 if file.is_file() and file.suffix.lower() in (".dbg", ".jpg", ".jpeg", ".par", ".scp"):
                     install(file, target / "debug" / file.name)

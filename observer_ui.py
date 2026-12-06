@@ -37,14 +37,14 @@ from observer_ftp import (FaultClient, FaultError, ftp_settings, load_settings, 
 from observer_link import (NET, SYSTEM_CLOCK, SYSTEM_GATEWAY_RESET, clock_words, diagnose_network,
                            discover_devices, gateway_clock, list_discovery_interfaces,
                            parse_clock, read_variables, write_request, write_variables)
-from observer_scope import (capture_block, live_section,
+from observer_scope import (announced_section, capture_block, live_section,
                             load_config as load_scope_config, sd_section)  # noqa: E402
 from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # noqa: E402
                            fmt_value, wave_from_fault, wave_from_scope)
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.6"
+APP_VERSION = "1.8.7"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -503,11 +503,19 @@ class MdiChild(Gtk.Box):
             strip.show()
 
     def _apply_shape(self):
-        """Clip the frame window to a rounded rectangle, all four corners.
+        """Clip the frame and every child window to one rounded rectangle.
 
-        Shaping the child window is the only way to round the bottom corners
-        without painting masks over whatever is behind the window: every view
-        inside draws into this window, so a cairo region clips them all.
+        Shaping the frame window is what rounds the bottom corners without
+        painting masks over the wallpaper: every view inside draws into that
+        window, so one cairo region clips them all.
+
+        The 调试界面 was the exception. Its left column is a GtkScrolledWindow
+        (the drawn circuit), and a scrolled window owns a GdkWindow of its
+        own; on the Kylin desktop the parent's shape did not reach that child
+        window, so it painted a square corner over the body's bottom-left
+        radius while the other windows looked right. Shaping each child window
+        with the same region, translated into its own coordinates, closes that
+        gap for every page.
         """
         window = self.frame.get_window() if hasattr(self, "frame") else None
         if window is None:
@@ -528,6 +536,38 @@ class MdiChild(Gtk.Box):
         context.fill()
         region = Gdk.cairo_region_create_from_surface(surface)
         window.shape_combine_region(region, 0, 0)
+        try:
+            okay, frame_x, frame_y = window.get_origin()
+        except (TypeError, ValueError):
+            return
+        if not okay:
+            return
+        for widget in self._windowed_widgets(self.frame):
+            child = widget.get_window()
+            if child is None or child is window:
+                continue
+            try:
+                okay, child_x, child_y = child.get_origin()
+            except (TypeError, ValueError):
+                continue
+            if not okay:
+                continue
+            child.shape_combine_region(region, frame_x - child_x, frame_y - child_y)
+
+    @staticmethod
+    def _windowed_widgets(widget):
+        """Every descendant that owns a GdkWindow (scrolled views do)."""
+        stack = list(widget.get_children())
+        while stack:
+            child = stack.pop()
+            try:
+                has_window = child.get_has_window()
+            except AttributeError:
+                has_window = False
+            if has_window and child.get_window() is not None:
+                yield child
+            if isinstance(child, Gtk.Container):
+                stack.extend(child.get_children())
 
     @staticmethod
     def _set_cursor(widget, name):
@@ -1258,24 +1298,44 @@ class InfoDialog(Gtk.Dialog):
         # the variable the .dev names.
         status = self.read_status()
         root = getattr(parent, "root", Path("software"))
-        section, source = sd_section(root, session.profile, session.side)
-        # The original page's 24 labels map one-for-one onto the SD card's
-        # [afe_scope] / [inu_scope] keys, and the field units disagree with
-        # the shipped template (数字数据地址 0x84A0 against 0x4000), so prefer
-        # the card itself; the shipped copy remains the fallback.
+        # Three sources, each logged before one is chosen. The announcement is
+        # the card's own runtime layout and the original prints exactly these
+        # numbers (数字数据地址 0x78E0 on one unit, 启动地址 0xB807 on 3.x);
+        # the card's config.ini and the shipped copy are fallbacks only.
+        announced = announced_section(device)
+        if announced is not None:
+            observer_log.info("详细信息 {} · 设备公告 · {}".format(
+                session.description,
+                ", ".join("{}={}".format(key, value)
+                          for key, value in sorted(announced.items()))), tag="info")
+        else:
+            observer_log.warning("详细信息 {} · 设备公告没有示波器配置".format(
+                session.description), tag="info")
+        shipped, shipped_source = sd_section(root, session.profile, session.side)
+        observer_log.info("详细信息 {} · 随包 config.ini 来源 {} · 原始 {}".format(
+            session.description, shipped_source or "未找到",
+            ", ".join("{}={}".format(key, value)
+                      for key, value in sorted((shipped or {}).items()))), tag="info")
         try:
             live, live_source = live_section(session.gateway, session.side, timeout=2.0)
         except Exception as exc:  # never block the page on a card hiccup
             observer_log.warning("在线读取 config.ini 失败 · {}".format(exc), tag="info")
             live, live_source = None, None
         if live:
+            observer_log.info("详细信息 {} · SD 卡 {} · {}".format(
+                session.description, live_source,
+                ", ".join("{}={}".format(key, value)
+                          for key, value in sorted(live.items()))), tag="info")
+        if announced is not None:
+            section, source = announced, "设备公告（网关报文）"
+        elif live:
             section, source = live, live_source
+        else:
+            section, source = shipped, shipped_source
         self.section = dict(section or {})
-        self.section_source = source or "未找到 config.ini"
-        observer_log.info("详细信息 {} · config.ini 来源 {} · 原始 {}".format(
-            session.description, self.section_source,
-            ", ".join("{}={}".format(key, value)
-                      for key, value in sorted(self.section.items()))), tag="info")
+        self.section_source = source or "未找到示波器配置"
+        observer_log.info("详细信息 {} · 实际采用 {}".format(
+            session.description, self.section_source), tag="info")
 
         labels = {}
         top = Gtk.Grid(column_spacing=14, row_spacing=14)
@@ -1283,13 +1343,16 @@ class InfoDialog(Gtk.Dialog):
         top.set_valign(Gtk.Align.START)
         top.attach(info_rows("设备信息", (
             ("设备名称", session.description),
-            ("设备说明", session.profile.label),
+            # The original prints the gateway's own hint here (BZ01, XZ27),
+            # which is announcement tag 6 — the same string the sidebar calls
+            # 序列号 — not the model description.
+            ("设备说明", device.serial or "—"),
             ("网关版本", device.firmware or "—"),
             ("DSP版本", status["version"] or "—"),
             ("设备时钟", status["clock"] or "读取中…"),
         ), labels), 0, 0, 1, 1)
         top.attach(info_rows("定义信息", (
-            ("引用文件", session.path.name),
+            ("引用文件", str(session.path)),
             ("ID号", str(device.device_id)),
             ("参数个数", str(len(session.definition.parameters))),
             ("变量个数", str(len(session.definition.variables))),
@@ -1297,25 +1360,35 @@ class InfoDialog(Gtk.Dialog):
         page.add(top)
         self.set_default_size(980, 640)
 
-        analog_rows = [
-            ("模拟通道个数", self._section_count(self.section, "achlcount")),
-            ("模拟通道地址", self._section_span(self.section, "achlbaseaddr", "achlcount")),
-            ("模拟数据地址", self._section_hex(self.section, "adatabaseaddr")),
-        ]
-        for key in sorted(self.section, key=self._data_order):
-            if key.startswith("adatabaseaddr") and key != "adatabaseaddr":
-                analog_rows.append((self._data_label(key),
-                                    self._section_hex(self.section, key)))
+        # The original lists one row per channel register and per data block
+        # (模拟通道地址0 / 模拟数据地址0 …), not one summed row: its 详细信息
+        # showed 模拟数据地址0..5 = 0x2000 0x2400 0x2800 0x2C00 0x3000 0x3400.
+        analog_rows = [("模拟通道个数", self._section_count(self.section, "achlcount"))]
+        analog_count = self._section_int(self.section, "achlcount") or 0
+        for index in range(min(analog_count, 32)):
+            analog_rows.append(("模拟通道地址{}".format(index),
+                                self._section_hex(self.section,
+                                                  "achlbaseaddr{}".format(index))))
+        for index in range(min(analog_count, 32)):
+            analog_rows.append(("模拟数据地址{}".format(index),
+                                self._section_hex(self.section,
+                                                  "adatabaseaddr{}".format(index))))
+        digital_rows = [("数字通道个数", self._section_count(self.section, "dchlcount"))]
+        digital_count = self._section_int(self.section, "dchlcount") or 0
+        for index in range(min(digital_count, 32)):
+            digital_rows.append(("数字通道地址{}".format(index),
+                                 self._section_hex(self.section,
+                                                   "dchlbaseaddr{}".format(index))))
+        for index in range(min(digital_count, 32)):
+            digital_rows.append(("数字比特地址{}".format(index),
+                                 self._section_hex(self.section,
+                                                   "dbitbaseaddr{}".format(index))))
+        digital_rows.append(("数字数据地址", self._section_hex(self.section, "ddatabaseaddr")))
         bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
         bottom.set_column_homogeneous(True)
         bottom.set_valign(Gtk.Align.START)
         bottom.attach(info_rows("模拟信号", tuple(analog_rows), labels), 0, 0, 1, 1)
-        bottom.attach(info_rows("数字信号", (
-            ("数字通道个数", self._section_count(self.section, "dchlcount")),
-            ("数字通道地址", self._section_span(self.section, "dchlbaseaddr", "dchlcount")),
-            ("数字比特地址", self._section_span(self.section, "dbitbaseaddr", "dchlcount")),
-            ("数字数据地址", self._section_hex(self.section, "ddatabaseaddr")),
-        ), labels), 1, 0, 1, 1)
+        bottom.attach(info_rows("数字信号", tuple(digital_rows), labels), 1, 0, 1, 1)
         bottom.attach(info_rows("采样地址", (
             ("采样长度地址", self._section_hex(self.section, "samplelenaddr")),
             ("采样分频地址", self._section_hex(self.section, "sampledivaddr")),
@@ -1331,9 +1404,9 @@ class InfoDialog(Gtk.Dialog):
         for name, label in labels.items():
             observer_log.info("详细信息 {} · {} = {}".format(
                 session.description, name, label.get_text()), tag="info")
-        page.note("地址取自网关 SD 卡 config.ini 的 [{}_scope]（来源：{}）；"
-                  "在线读取失败时用随包副本。设备时钟取自网关公告报文。"
-                  .format(session.side, self.section_source))
+        page.note("示波器地址取自主控器公告报文（来源：{}），与 SD 卡 [{}_scope] 的键名一致；"
+                  "公告缺失才回退到卡上的 config.ini 和随包副本。设备时钟、网关版本与 DSP 版本"
+                  "同样取自公告报文。".format(self.section_source, session.side))
         self.version_label = labels.get("DSP版本")
         self.clock_label = labels.get("设备时钟")
         self.connect("destroy", self._stop_refresh)
@@ -1395,23 +1468,36 @@ class InfoDialog(Gtk.Dialog):
         return None
 
     def read_version(self):
+        """DSP版本: announcement tag 512, with the .dev word logged beside it.
+
+        The original does not show SymSoftVer — on the comparison screenshots
+        it printed 0 for BZ01/BZ12/XZ27 while that variable held 408 / 57. The
+        announcement carries one version word and every captured unit sent 0,
+        so the announcement is the source; the .dev value is still read and
+        logged so a disagreement can be diagnosed from the field log.
+        """
         item = self.version_item()
-        if item is None:
-            return "—"
-        try:
-            with NET:
-                payload, _family = read_variables(self.session.gateway, self.session.description,
-                                                  [item["address"]], device=self.device,
-                                                  timeout=0.8)
-        except (OSError, ValueError) as exc:
-            observer_log.warning("读取 DSP 版本失败 · {}".format(exc), tag="info")
-            return "—"
-        raw = (payload or {}).get(item["address"])
-        value = decode_value(raw, item, self.session.family) if raw is not None else None
-        observer_log.info("DSP 版本 {} · {} 原始 {} → {}".format(
-            self.session.description, item.get("name"),
-            item["address"], value), tag="info")
-        return self.format_version(value) if value is not None else "—"
+        dev_value = None
+        if item is not None:
+            try:
+                with NET:
+                    payload, _family = read_variables(
+                        self.session.gateway, self.session.description,
+                        [item["address"]], device=self.device, timeout=0.8)
+            except (OSError, ValueError) as exc:
+                observer_log.warning("读取 DSP 版本失败 · {}".format(exc), tag="info")
+                payload = None
+            raw = (payload or {}).get(item["address"])
+            if raw is not None:
+                dev_value = decode_value(raw, item, self.session.family)
+        observer_log.info("DSP 版本 {} · 公告原字 {} · {}@0x{:04X} = {}".format(
+            self.session.description, getattr(self.device, "dsp", None),
+            item.get("name") if item else "无", item["address"] if item else 0,
+            dev_value), tag="info")
+        announced = getattr(self.device, "dsp", None)
+        if announced is not None:
+            return self.format_version(announced)
+        return self.format_version(dev_value) if dev_value is not None else "—"
 
     def read_status(self):
         """Clock and version for the first paint (fresh, not from the poll)."""
@@ -1504,19 +1590,18 @@ class InfoDialog(Gtk.Dialog):
 
     @staticmethod
     def format_version(value):
-        """The DSP software version the way ver2str.dll renders it.
+        """DSP版本 straight from the gateway announcement (tag 512).
 
         The original hands the version words to ver2str.dll, whose format
-        strings are %d, %d.%d, %d.%d.%d and %d.%d.%d.%d. The .dev exposes one
-        word (27 on the Sishui 3.20 card), so the version is 2.7; printing the
-        bare 27 is what the field reported as wrong.
+        strings are %d, %d.%d, %d.%d.%d and %d.%d.%d.%d, chosen by how many
+        words it gets. The announcement carries one word, and every captured
+        unit announced 0 — which is exactly what the original printed on all
+        five comparison screenshots, while the .dev's SymSoftVer held 57 and
+        408 on those same units. So print the word itself; never repack it.
         """
         if value is None:
             return "—"
-        number = int(round(value))
-        if 10 <= number < 100:
-            return "{}.{}".format(number // 10, number % 10)
-        return str(number)
+        return str(int(round(value)))
 
 
 class TextDialog(Gtk.Dialog):
@@ -2349,26 +2434,35 @@ class DebugWindow(MdiChild):
                     entry.set_text(text)
                 finally:
                     entry._setting_text = False
+        # 控制方式 is a pair of toggles driven by the device's own
+        # ParTQControlMode; without this the blue "current mode" highlight
+        # never appeared, because the sync had drifted into the typed-box
+        # handler and only ran while the operator edited a given value.
+        self.sync_mode_buttons()
+
+    def sync_mode_buttons(self):
+        buttons = getattr(self, "mode_buttons", None)
+        if not buttons or getattr(self, "_syncing_mode", False):
+            return
+        value, _unit, _item = self.diagram.value("inu", ["ParTQControlMode"],
+                                                 ("控制", "方式"))
+        self._syncing_mode = True
+        try:
+            for text, button in buttons.items():
+                if value is None:
+                    active = False
+                else:
+                    active = (text == "远程控制") == (int(round(value)) != 0)
+                if button.get_active() != active:
+                    button.set_active(active)
+        finally:
+            self._syncing_mode = False
 
     def _entry_typed(self, entry):
         """Remember when the operator last edited a given-value box."""
         if getattr(entry, "_setting_text", False):
             return
         entry._typed_at = time.monotonic()
-        buttons = getattr(self, "mode_buttons", None)
-        if buttons:
-            value, _unit, _item = self.diagram.value("inu", ["ParTQControlMode"], ("控制", "方式"))
-            self._syncing_mode = True
-            try:
-                for text, button in buttons.items():
-                    if value is None:
-                        active = False
-                    else:
-                        active = (text == "远程控制") == (int(round(value)) != 0)
-                    if button.get_active() != active:
-                        button.set_active(active)
-            finally:
-                self._syncing_mode = False
 
     def run_command(self, item):
         device = item.get("device", "").lower()
@@ -3882,18 +3976,21 @@ class ChannelPickerDialog(Gtk.Dialog):
         for session in sessions:
             try:
                 config = load_scope_config(profile_dir(root, session.profile),
-                                           session.profile, session.side)
+                                           session.profile, session.side,
+                                           device=session.device)
             except (OSError, ValueError, AttributeError):
                 config = None
-            if config is not None and config.analog_count:
-                limit = "{} {} 个".format(self.SIDE_LABEL.get(session.side, session.side),
-                                          config.analog_count)
+            if config is not None and (config.analog_count or config.digital_count):
+                limit = "{} 模拟 {} 个、数字 {} 个".format(
+                    self.SIDE_LABEL.get(session.side, session.side),
+                    config.analog_count, config.digital_count)
                 if limit not in limits:
                     limits.append(limit)
         if limits:
             limit_hint = Gtk.Label(
-                label="设备上限：{}。开始录波时，超出上限的通道只保留前 N 个，其余自动忽略。"
-                      .format("、".join(limits)), xalign=0)
+                label="设备上限：{}。录波只用模拟通道寄存器：数字量（位）也要占一个模拟通道，"
+                      "整台示波器最多显示 8 条曲线；开始录波时超出上限的通道只保留前 N 个，"
+                      "其余自动忽略。".format("；".join(limits)), xalign=0)
             limit_hint.set_line_wrap(True)
             limit_hint.get_style_context().add_class("hint")
             box.pack_start(limit_hint, False, False, 0)
@@ -4148,7 +4245,8 @@ class ScopeWindow(WaveViewer):
             return None
         session = self.channels[0][0]
         return load_scope_config(profile_dir(self.app.root, session.profile),
-                                 session.profile, session.side)
+                                 session.profile, session.side,
+                                 device=session.device)
 
     def edit_sampling(self):
         """The original 示波器配置 dialog: 设置 / 触发, 确定 / 取消."""
@@ -4296,7 +4394,8 @@ class ScopeWindow(WaveViewer):
             return
         session = self.channels[0][0]
         config = load_scope_config(profile_dir(self.app.root, session.profile),
-                                   session.profile, session.side)
+                                   session.profile, session.side,
+                                   device=session.device)
         # The drive has a fixed number of channel registers (4 on the 2.0 cards,
         # 6 on the 3.x cards). Refusing to record because the list held one more
         # channel than that left the operator with no waveform at all; keep the
