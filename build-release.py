@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "software"
 if not SOURCE.is_dir():
     SOURCE = ROOT.parent / "龙源变频器Observer"
-VERSION = "1.8.7"
+VERSION = "1.8.8"
 # Every top-level module except the build scripts themselves. Listing them by
 # hand is how 1.8.0/1.8.1 shipped without observer_scope.py and died at import.
 MODULES = sorted(path.name for path in ROOT.glob("*.py")

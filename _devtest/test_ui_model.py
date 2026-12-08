@@ -64,5 +64,65 @@ class ModelSwitchTests(unittest.TestCase):
         self.assertIs(self.debug.diagram._session("afe"), session)
 
 
+class DeviceTreeTest(unittest.TestCase):
+    """A gateway that answers twice must still own one row per side."""
+
+    def test_duplicate_replies_collapse(self):
+        afe = DiscoveredDevice("10.9.0.2", "afe_v2.0", 3, 32, "BZ01", "", None)
+        inu = DiscoveredDevice("10.9.0.2", "inu_v2.0", 2, 32, "BZ01", "", None)
+        duplicates = observer_ui.dedupe_devices([afe, inu, afe], [inu])
+        self.assertEqual([device.description for device in duplicates],
+                         ["afe_v2.0", "inu_v2.0"])
+
+    def test_merge_keeps_manual_devices(self):
+        app = Gtk.Application(application_id="local.test.observer.tree")
+        window = observer_ui.ObserverWindow(app, ROOT)
+        device = DiscoveredDevice("10.9.0.2", "afe_v2.0", 3, 32, "BZ01", "", None)
+        window.discovered = (device,)
+        window.merge_devices()
+        window.merge_devices()
+        self.assertEqual(window.devices, (device,))
+
+
+class LampTest(unittest.TestCase):
+    """A power unit in fault lights its lamp red, not green."""
+
+    def block_colour(self, fault):
+        from unittest import mock
+        class Recorder:
+            def __getattr__(self, name):
+                return lambda *args, **kwargs: None
+
+        view = observer_ui.DiagramView.__new__(observer_ui.DiagramView)
+        view.value = lambda *args, **kwargs: (fault, "", {"address": 0x1818})
+        calls = {}
+
+        def lamp(_self, context, cx, cy, on, radius=5, color=None):
+            calls.update(on=on, color=color)
+
+        with mock.patch.object(observer_ui.DiagramView, "lamp_dot", lamp), \
+                mock.patch.object(observer_ui.DiagramView, "round_rect"), \
+                mock.patch.object(observer_ui.DiagramView, "igbt"), \
+                mock.patch.object(observer_ui.DiagramView, "text",
+                                  return_value=(40, 12)), \
+                mock.patch.object(observer_ui.DiagramView, "text_width",
+                                  return_value=40), \
+                mock.patch.object(observer_ui.DiagramView, "fit_size",
+                                  return_value=9):
+            view.block(Recorder(), 0, 0, 96, 96, "网侧功率单元 AFE", "afe",
+                       ["NPR_Fault_Word"], ("网侧", "故障"))
+        return calls
+
+    def test_fault_lamp_is_red(self):
+        calls = self.block_colour(0x00A9)
+        self.assertTrue(calls["on"])
+        self.assertEqual(calls["color"], observer_ui.DiagramView.RED)
+
+    def test_healthy_lamp_stays_green(self):
+        calls = self.block_colour(0)
+        self.assertFalse(calls["on"])
+        self.assertIsNone(calls["color"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -232,24 +232,42 @@ def load_scope(path):
 
 
 def _fault_channel(data, start, points, width, definition):
+    """Decode one channel of ``points`` samples from a version 100 FLT record.
+
+    Every sample occupies four bytes whatever the converter generation. The
+    32-bit cards write a native little-endian float or integer. The 16-bit
+    cards (Observer15/20, v2.3.1b) write a big-endian 16-bit integer into the
+    first two bytes of the slot and leave the rest zero — checked byte by byte
+    on the XZ04 and BZ12 records: bytes 2 and 3 are zero everywhere, and only
+    the big-endian read turns the bridge currents into a smooth trace
+    (lag-5 autocorrelation 0.87 against 0.17 for the little-endian read) and
+    puts 直流母线电压 at its real ~1.1 kV level. Reading the little-endian low
+    half, as 1.5–1.8.7 did, multiplied every 16-bit sample by 256: that is the
+    jagged trace and the absurd volt axis.
+    """
     channel_type = definition.get("type")
     qbit = definition.get("qbit", 0)
-    if channel_type == "float" and width == 32:
-        values = struct.unpack_from("<{}f".format(points), data, start)
-        if all(math.isfinite(sample) for sample in values):
-            return values, definition.get("unit", "")
-    words = struct.unpack_from("<{}I".format(points), data, start)
-    if channel_type not in ("signed", "unsigned") or not 0 <= qbit <= 31:
-        return words, "原始值"
-    mask = (1 << width) - 1
-    if channel_type == "signed":
-        sign = 1 << (width - 1)
-        values = tuple(((word & mask) ^ sign) - sign for word in words)
+    unit = definition.get("unit") or ""
+    if width == 32:
+        if channel_type == "float":
+            values = struct.unpack_from("<{}f".format(points), data, start)
+            # A slot the drive saved as a plain integer, in a variable the .dev
+            # declares as float, decodes to a denormal (e.g. 6 -> 4.2e-45) in
+            # the 2026 XZ27 records. Treat the whole channel as int32 then.
+            usable = all(math.isfinite(value) for value in values)
+            denormal = sum(1 for value in values if value and abs(value) < 1e-30)
+            if usable and denormal * 2 <= points:
+                return values, unit
+        words = struct.unpack_from("<{}i".format(points), data, start)
     else:
-        values = tuple(word & mask for word in words)
-    if qbit:
-        values = tuple(math.ldexp(value, -qbit) for value in values)
-    return values, definition.get("unit", "")
+        # Big-endian int16 in the first half of each four-byte slot.
+        words = struct.unpack_from(">{}h".format(points * 2), data, start)[0::2]
+    if channel_type == "unsigned":
+        mask = (1 << width) - 1
+        words = tuple(word & mask for word in words)
+    if qbit and 0 <= qbit <= 31:
+        words = tuple(math.ldexp(value, -qbit) for value in words)
+    return tuple(words), unit
 
 
 def _fault_definitions(device_definition):
@@ -268,7 +286,11 @@ def _fault_definitions(device_definition):
 def load_fault(path, device_definition=None):
     """Read version 100 FLT, using the corresponding DEV to decode analog types."""
     path = Path(path)
-    data = path.read_bytes()
+    return load_fault_bytes(path.read_bytes(), device_definition, path.name)
+
+
+def load_fault_bytes(data, device_definition=None, name="record"):
+    """``load_fault`` for bytes already in memory (also used by the tests)."""
     try:
         if struct.unpack_from("<I", data)[0] != 100:
             raise ValueError("故障录波版本无效")
@@ -292,7 +314,7 @@ def load_fault(path, device_definition=None):
             raise ValueError("故障录波数据长度无效")
         descriptor_words = struct.unpack_from("<{}H".format(descriptors), data, start)
     except (ValueError, struct.error, OverflowError) as error:
-        raise ValueError("{} 的故障录波格式无法读取".format(path.name)) from error
+        raise ValueError("{} 的故障录波格式无法读取".format(name)) from error
 
     analog_definitions, digital_definitions = _fault_definitions(device_definition)
     addresses = list(descriptor_words[:analog_count + digital_count])

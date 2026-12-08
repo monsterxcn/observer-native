@@ -52,13 +52,17 @@ try {
     }
 
     Write-Host '请在原来能连接设备的 Windows 电脑上取样。'
-    Write-Host '待提示开始后，用原 Observer 连接惯用的设备并查看实时数据。'
+    Write-Host '待提示开始后，用原 Observer 连接设备，按这里的说明操作。'
     $target = ([string](Read-Host '输入设备或网关 IPv4 地址，直接按 Enter 则按默认端口抓包')).Trim()
     $address = $null
     if ($target -and ($target -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
         -not [Net.IPAddress]::TryParse($target, [ref]$address) -or $address.ToString() -ne $target)) {
         throw 'IPv4 地址格式有误。请重新运行，输入 Observer 连接框里填写的地址。'
     }
+    $model = ([string](Read-Host '机型（Observer15 / Observer20 / 2.3.1b / 2.4.1，直接按 Enter 跳过）')).Trim()
+    $action = ([string](Read-Host '要复现的操作（录波 / 故障记录 / 调试，直接按 Enter 跳过）')).Trim()
+    if ($model -notmatch '^[\w.\-]{0,16}$') { $model = '' }
+    if ($action -notmatch '^[\w一-龥.\-]{0,16}$') { $action = '' }
 
     try { $lockHeld = $mutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $lockHeld = $true }
@@ -75,7 +79,9 @@ try {
 
     $token = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $filterName = "Obs$token"
+    $label = @($model, $action) | Where-Object { $_ } | Select-Object -First 1
     $name = 'Observer-Capture-{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $token
+    if ($label) { $name = "【$label】$name" }
     $work = Join-Path $PSScriptRoot $name
     New-Item -ItemType Directory -Path $work | Out-Null
     $etl = Join-Path $work 'observer.etl'
@@ -96,10 +102,10 @@ try {
     Assert-PacketMonitorSucceeded $result '启动抓包失败'
     $started = $true
     $startTime = (Get-Date).ToString('o')
-    Write-Host '抓包已开始。请在 90 秒内连接设备，查看实时数据，并保持约 10 秒。' -ForegroundColor Green
-    Write-Host '查看完后回到这里按 Enter 停止，也会在 90 秒后自动停止。'
+    Write-Host '抓包已开始。请在 180 秒内连接设备，完整做一遍要复现的操作（录波请一直等到它出结果或报错）。' -ForegroundColor Green
+    Write-Host '操作完成后回到这里按 Enter 停止，也会在 180 秒后自动停止。'
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while ($watch.Elapsed.TotalSeconds -lt 90) {
+    while ($watch.Elapsed.TotalSeconds -lt 180) {
         if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { break }
         Start-Sleep -Milliseconds 200
     }
@@ -138,7 +144,14 @@ try {
         }
         $content = @("开始 $startTime", "结束 $endTime", 'UDP 8090 ↔ 8091')
         if ($target) { $content += "设备或网关 $target" }
+        if ($model) { $content += "机型 $model" }
+        if ($action) { $content += "复现操作 $action" }
+        $content += 'Observer 窗口上的提示（录波结果、报错等），请照抄一行：'
+        $content += ([string](Read-Host '录波/操作结果提示（直接按 Enter 跳过）')).Trim()
         $content += $result.Message
+        # UTF-8 with BOM: Notepad on the field PC shows Chinese correctly, and
+        # this file is never GBK — the mojibake in earlier notes came from
+        # reading the original program's GBK text as UTF-8.
         Set-Content -LiteralPath $notes -Value $content -Encoding UTF8
         $artifact = $etl
         if ($result.Code -eq 0 -and (Test-Path -LiteralPath $pcap -PathType Leaf) -and

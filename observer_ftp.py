@@ -31,11 +31,53 @@ _NAME = re.compile(
 )
 
 SIDES = ("afe", "inu")
-# The new gateways (Observer15/20) mount the share at the card root, so their
-# folders are disk/<side>/fault (config.ini: fault=/disk/afe/fault); the older
-# gateways expose <side>/fault directly. Try both, never one.
-FAULT_DIRS = ("disk/{side}/fault", "/disk/{side}/fault",
-              "{side}/fault", "/{side}/fault")
+
+
+def _ini_value(text, section, key):
+    """First value of ``key`` in ``section`` of an INI text, or None."""
+    current = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().lower()
+            continue
+        if current != section:
+            continue
+        name, equals, value = line.partition("=")
+        if equals and name.strip().lower() == key:
+            return value.strip()
+    return None
+
+
+def fault_paths(side, configured=None):
+    """Every FTP path that may hold this side's records, most likely first.
+
+    The card dump keeps the gateway's own tree: config/config.ini, afe/fault,
+    inu/fault. The gateway files themselves still name the internal mount
+    (/disk/<side>/fault via <side>.ini [dir] fault=), so the same path with the
+    disk level dropped is what the FTP share actually serves. A 550 cannot tell
+    "no such folder" from "no records", so every form is offered.
+    """
+    paths = []
+
+    def add(path):
+        path = (path or "").strip().lstrip("/")
+        if not path:
+            return
+        for candidate in (path, "/" + path):
+            if candidate not in paths:
+                paths.append(candidate)
+
+    if configured:
+        add(configured)
+        stripped = configured.strip().lstrip("/")
+        if stripped.startswith("disk/"):
+            add(stripped[len("disk/"):])
+    add("{side}/fault".format(side=side))
+    add("disk/{side}/fault".format(side=side))
+    return paths
 
 
 def parse_record_name(side, name, path=None):
@@ -82,6 +124,7 @@ class FaultClient:
         self.timeout = timeout
         self.encoding = encoding
         self.ftp = None
+        self.last_dir = None
 
     # -- connection ------------------------------------------------------
     def connect(self):
@@ -173,6 +216,34 @@ class FaultClient:
         except ftplib.all_errors as exc:
             raise FaultError("读取目录 {} 失败 · {}".format(path, exc)) from exc
 
+    def _fault_dir(self, side):
+        """The fault path the gateway itself records, or None.
+
+        Read the card's own files, in the order the gateway writes them:
+        <side>.ini ([dir] fault=), then config/config.ini ([<side>_dir]
+        fault=), then config.ini. This is the "use the gateway's own file"
+        rule: a merged program that only knows one layout gets the other
+        generation wrong.
+        """
+        cached = getattr(self, "_fault_dirs", None)
+        if cached is None:
+            cached = self._fault_dirs = {}
+        if side in cached:
+            return cached[side]
+        value = None
+        for path, section in (("{}.ini".format(side), "dir"),
+                              ("config/config.ini", "{}_dir".format(side)),
+                              ("config.ini", "{}_dir".format(side))):
+            try:
+                text = self.read_text(path)
+            except FaultError:
+                continue
+            value = _ini_value(text, section, "fault")
+            if value:
+                break
+        cached[side] = value
+        return value
+
     def list_faults(self, side):
         """Records in the side's fault folder, newest first.
 
@@ -185,8 +256,7 @@ class FaultClient:
         Observer15/20 record list look empty while it sat one level up.
         """
         errors = []
-        for template in FAULT_DIRS:
-            path = template.format(side=side)
+        for path in fault_paths(side, self._fault_dir(side)):
             try:
                 entries = self._listing(path)
             except FaultError as exc:
@@ -202,6 +272,7 @@ class FaultClient:
                     records.append(record)
             if records:
                 records.sort(key=lambda item: item.when, reverse=True)
+                self.last_dir = path
                 return records
         if errors:
             raise FaultError(errors[-1])

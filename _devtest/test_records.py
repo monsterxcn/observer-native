@@ -4,6 +4,7 @@
     python3 _devtest/test_records.py
 """
 
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ sys.path.insert(0, str(HERE))
 
 import fault_codes            # noqa: E402
 import observer_ftp           # noqa: E402
-from observer_data import load_device, load_fault  # noqa: E402
+from observer_data import Device, load_device, load_fault, load_fault_bytes  # noqa: E402
 import make_records           # noqa: E402
 from mock_ftp import Server   # noqa: E402
 
@@ -155,6 +156,71 @@ class RecordFileTest(unittest.TestCase):
         finally:
             client.close()
             server.stop()
+
+
+class FaultPathTest(unittest.TestCase):
+    """The fault folder is found from the gateway's own file, /disk or not."""
+
+    def test_disk_level_is_dropped(self):
+        # inu.ini on the card: [dir] fault=/disk/inu/fault. The card dump keeps
+        # inu/fault at the root, so the FTP path must not carry the disk level.
+        paths = observer_ftp.fault_paths("inu", "/disk/inu/fault")
+        self.assertIn("inu/fault", paths)
+        self.assertIn("/inu/fault", paths)
+        self.assertIn("disk/inu/fault", paths)
+        # Whatever the gateway names first, the /disk level is always offered
+        # both with and without, so one generation's layout cannot hide the other.
+        self.assertEqual({path.lstrip("/") for path in paths},
+                         {"disk/inu/fault", "inu/fault"})
+
+    def test_without_a_gateway_file_the_old_layout_still_works(self):
+        paths = observer_ftp.fault_paths("afe")
+        self.assertIn("afe/fault", paths)
+        self.assertIn("disk/afe/fault", paths)
+        self.assertNotIn("", paths)
+
+    def test_ini_value_reads_the_dir_section(self):
+        text = "[device]\r\nname=inu_v2.0\r\n[dir]\r\nfault=/disk/inu/fault\r\nevent=x\r\n"
+        self.assertEqual(observer_ftp._ini_value(text, "dir", "fault"), "/disk/inu/fault")
+        self.assertIsNone(observer_ftp._ini_value(text, "scope", "fault"))
+
+
+class FaultChannel16Test(unittest.TestCase):
+    """16-bit records carry a big-endian int16 in the first two of four bytes."""
+
+    def record(self, raw_samples, definition):
+        preamble = struct.pack("<I", 100) + b"inu_v2.0\x00"
+        header = struct.pack("<H12I", 16, 0x0001, 2021, 1, 27, 11, 39, 57,
+                             800, 1, 400, 1, 0)
+        descriptor = struct.pack("<H", 0x1818)
+        data = preamble + header + descriptor + raw_samples
+        if definition is not None:
+            definition = Device({}, [], [dict(definition, address=0x1818)])
+        return load_fault_bytes(data, definition)
+
+    def test_big_endian_sample(self):
+        # value -8448 (= 0xDF00 as a signed 16-bit) with qbit 3 -> -1056.
+        # Bytes 00 DF 00 00 read little-endian would give 57088 -> 7136 V,
+        # the jagged axis the field reported.
+        definition = {"name": "mpr_ugab", "type": "signed", "qbit": 3, "unit": "V"}
+        samples = b"".join(struct.pack(">h", value) + b"\x00\x00"
+                           for value in (-8448, 0, 223) * 267)
+        samples = samples[:800 * 4]
+        fault = self.record(samples, definition)
+        self.assertEqual(fault.units[0], "V")
+        self.assertAlmostEqual(fault.samples[0][0], -1056.0)
+        self.assertAlmostEqual(fault.samples[0][1], 0.0)
+        self.assertAlmostEqual(fault.samples[0][2], 223 / 8.0)
+
+    def test_missing_definition_stays_a_signed_integer(self):
+        # An address the .dev does not define used to come back as raw 32-bit
+        # words labelled 原始值; it must stay one sample per address.
+        samples = b"".join(struct.pack(">h", value) + b"\x00\x00"
+                           for value in (-2, 300, 0) * 267)
+        samples = samples[:800 * 4]
+        fault = self.record(samples, None)
+        self.assertEqual(fault.samples[0][:3], (-2, 300, 0))
+        self.assertEqual(fault.units[0], "")
 
 
 if __name__ == "__main__":

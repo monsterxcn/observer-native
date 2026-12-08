@@ -44,7 +44,7 @@ from observer_wave import (CHANNEL_COLORS, WaveChannel, WaveData, WavePlot,  # n
 from profiles import PROFILES, device_file, profile_dir, profiles_for, side_of  # noqa: E402
 
 APP_NAME = "Observer"
-APP_VERSION = "1.8.7"
+APP_VERSION = "1.8.8"
 CYCLE = 800
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -1205,6 +1205,25 @@ class DiagnoseDialog(Gtk.Dialog):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
         clipboard.store()
+
+
+def dedupe_devices(*groups):
+    """Devices from several discovery rounds, one row per gateway and side.
+
+    A gateway answers both the broadcast and the unicast probe, so one round
+    can carry the same (gateway, description) twice. Keeping both is what made
+    the tree show two 网侧 rows under one gateway until a later search happened
+    to deliver only one.
+    """
+    merged, seen = [], set()
+    for group in groups:
+        for device in group or ():
+            key = (device.gateway, device.description)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(device)
+    return merged
 
 
 def info_rows(title, rows, labels=None):
@@ -3047,14 +3066,15 @@ class DiagramView(Gtk.ScrolledWindow):
         value = self.ellipsis(context, value, size, room, True) if room < 30 else value
         self.text(context, x + width, y - 1, value, size, bold=True, color=self.INK, anchor="end")
 
-    def lamp_dot(self, context, cx, cy, on, radius=5):
+    def lamp_dot(self, context, cx, cy, on, radius=5, color=None):
+        """One status lamp. ``color`` overrides the lit green (fault lamps)."""
+        if color is None:
+            color = self.GREEN if on else self.GREY
         if on:
-            context.set_source_rgba(self.GREEN[0], self.GREEN[1], self.GREEN[2], 0.22)
+            context.set_source_rgba(color[0], color[1], color[2], 0.22)
             context.arc(cx, cy, radius + 3, 0, 2 * math.pi)
             context.fill()
-            context.set_source_rgb(*self.GREEN)
-        else:
-            context.set_source_rgb(*self.GREY)
+        context.set_source_rgb(*color)
         context.arc(cx, cy, radius, 0, 2 * math.pi)
         context.fill()
 
@@ -3146,8 +3166,10 @@ class DiagramView(Gtk.ScrolledWindow):
         top = y + 74
         _width, line_height = self.text(context, left + 4 + 4 + 5, top, text, 9, bold=bold,
                                         color=color)
-        # Centre the lamp on the text box, not on its top edge.
-        self.lamp_dot(context, left + 4, top + line_height / 2.0, on, radius=4)
+        # Centre the lamp on the text box, not on its top edge. A fault lights
+        # the lamp red, the same colour as its code; only a healthy unit is green.
+        self.lamp_dot(context, left + 4, top + line_height / 2.0, on, radius=4,
+                      color=color if on else None)
 
     # -- circuit drawing --------------------------------------------------
     PHASE = ((0.86, 0.62, 0.04), (0.10, 0.60, 0.30), (0.80, 0.20, 0.20))  # 黄 / 绿 / 红
@@ -5234,10 +5256,23 @@ class FaultBrowserWindow(MdiChild):
             self.app.show_message(error or "波形读取失败")
             return False
         observer_log.info("打开故障记录 {} · {}".format(self.host, record.name), tag="ftp")
+        # Build the window first: printing "已打开" and then failing inside the
+        # constructor left the operator with a success message and no window,
+        # and the exception itself only reached stderr, which a desktop launch
+        # throws away.
+        try:
+            window = FaultWindow(self.app, path, fault, profile_key=profile_key,
+                                 browser=self, downloaded=True)
+            window.device_key = (self.host, self.description)
+            self.app.desktop.add_child(window)
+        except Exception as exc:            # never claim a window that did not open
+            observer_log.exception("打开故障记录波形失败 {} · {}".format(
+                self.host, record.name), tag="ftp")
+            message = "波形窗口打开失败 · {}".format(exc)
+            self.status.set_text(message)
+            self.app.show_message(message)
+            return False
         self.status.set_text("已打开 {}".format(record.name))
-        window = FaultWindow(self.app, path, fault, profile_key=profile_key, browser=self, downloaded=True)
-        window.device_key = (self.host, self.description)
-        self.app.desktop.add_child(window)
         return False
 
     def close(self):
@@ -5736,18 +5771,27 @@ class ObserverWindow(Gtk.ApplicationWindow):
     def search_done(self, devices, error, trace):
         self.searching = False
         # Keep what earlier searches found: one missed broadcast must not make a
-        # converter disappear from the tree.
-        merged = list(devices)
-        known = {(device.gateway, device.description) for device in merged}
-        for device in self.discovered:
-            if (device.gateway, device.description) not in known:
-                merged.append(device)
-                known.add((device.gateway, device.description))
-        self.discovered = tuple(merged)
+        # converter disappear from the tree. A gateway answers both the broadcast
+        # and the unicast probe, so the same (gateway, description) can arrive
+        # twice in one round — that is what used to show two 网侧 rows under one
+        # gateway until a later search happened to deliver only one.
+        merged, known = [], set()
+        for device in list(devices) + list(self.discovered):
+            key = (device.gateway, device.description)
+            if key in known:
+                continue
+            known.add(key)
+            merged.append(device)
+        self.discovered = tuple(dedupe_devices(merged))
         self.log_search(devices, error, trace)
         self.discovery_log = trace[-40:]
+        before = self.devices
         self.merge_devices()
-        self.rebuild_tree()
+        # Clearing and refilling the tree on every 8-second search makes the
+        # sidebar blink. Redraw only when a gateway, a device or its 机位号
+        # actually changed.
+        if self.devices != before:
+            self.rebuild_tree()
         # Retry quickly while nothing has been found yet, then back off.
         if self.retry_timer:
             GLib.source_remove(self.retry_timer)
@@ -5769,12 +5813,9 @@ class ObserverWindow(Gtk.ApplicationWindow):
         return False
 
     def merge_devices(self):
-        merged = list(self.discovered)
-        known = {(device.gateway, device.description) for device in merged}
-        for key in sorted(self.manual_devices):
-            if key not in known:
-                merged.append(self.manual_devices[key])
-        self.devices = tuple(merged)
+        self.devices = tuple(dedupe_devices(
+            self.discovered,
+            [self.manual_devices[key] for key in sorted(self.manual_devices)]))
 
     @staticmethod
     def load_known_gateways():
